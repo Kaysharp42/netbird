@@ -177,6 +177,74 @@ test('invalid_grant clears refresh, prompts and runs interactive extension witho
   assert.equal(h.controller.session?.minutes, undefined)
 })
 
+for (const failure of ['network', 'timeout', 'server', 'flow', 'permission', 'missing subject']) {
+  test(`refresh failure (${failure}) keeps grant and device and prompts once`, async (t) => {
+    const h = await connected(t)
+    if (failure === 'flow') h.getSSOFlow = async () => { throw { code: 'unreachable' } }
+    if (failure === 'permission') h.contains = async () => false
+    const send = t.mock.method(globalThis, 'fetch', async () => {
+      if (failure === 'server') return Response.json({ error: 'invalid_grant' }, { status: 503 })
+      if (failure === 'missing subject') return Response.json({ access_token: `a.${btoa('{"aud":"aud"}')}.b` })
+      throw failure === 'timeout' ? new DOMException('timeout', 'TimeoutError') : new TypeError('offline')
+    })
+    const extend = t.mock.method(h, 'extend')
+    t.mock.timers.tick(10 * minute)
+    await flush()
+    t.mock.timers.tick(minute)
+    await flush()
+    assert.equal(h.controller.session?.minutes, 9)
+    assert.equal(h.disconnects, 0)
+    assert.ok(h.mem.data.has(StorageKey.peerIdentity))
+    assert.ok(JSON.stringify(h.session.data.get(StorageKey.authTokens)).includes(REFRESH))
+    assert.equal(send.mock.callCount(), failure === 'flow' || failure === 'permission' ? 0 : 1)
+    assert.equal(extend.mock.callCount(), 0)
+  })
+}
+
+async function raceInteractiveWithRetry(t: TestContext, success: boolean) {
+  const h = await connected(t)
+  const retry = deferred<Response>()
+  let attempts = 0
+  t.mock.method(globalThis, 'fetch', async () => ++attempts === 1 ? new Response(null, { status: 503 }) : retry.promise)
+  t.mock.timers.tick(10 * minute)
+  await flush()
+  const login = deferred<AuthResult>()
+  h.runPkce = () => login.promise
+  const interactive = h.controller.beginSignIn()
+  await flush()
+  h.controller.session?.update(at(19))
+  await flush()
+  assert.equal(attempts, 2)
+  const extended: string[] = []
+  h.extend = async (jwt) => (extended.push(jwt), { deadline: at(60) })
+  login.resolve(auth)
+  await flush()
+  assert.deepEqual(extended, [])
+  retry.resolve(success ? response() : new Response(null, { status: 503 }))
+  await interactive
+  assert.deepEqual(extended, [success ? token() : JWT])
+  assert.equal(h.controller.session?.minutes, undefined)
+  assert.equal(h.state().kind, 'connected')
+}
+
+test('interactive completion waits for a silent retry and extends when the retry fails', (t) => raceInteractiveWithRetry(t, false))
+test('interactive completion does not duplicate a successful silent extension', (t) => raceInteractiveWithRetry(t, true))
+
+test('dev HTTP token endpoint works for silent refresh as well as sign-in', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
+  const h = harness({ managementURL: MGMT }, true, true)
+  h.flow = { ...pkceFlow, tokenEndpoint: 'http://localhost/token' }
+  h.deadline = at(20)
+  t.mock.method(globalThis, 'fetch', async () => response())
+  const extend = t.mock.method(h, 'extend')
+  await h.controller.setConfig(config())
+  await h.controller.beginSignIn()
+  t.mock.timers.tick(10 * minute)
+  await flush()
+  assert.equal(extend.mock.callCount(), 1)
+  h.controller.stop()
+})
+
 test('refresh for a different owner wipes both areas, stops and requires sign-in', async (t) => {
   const h = await connected(t)
   t.mock.method(globalThis, 'fetch', async () => response('another-user'))
@@ -660,13 +728,17 @@ test('F-2: a changed management URL stops the running client and resets the stat
   assert.equal(state.kind === 'ready' && state.canReconnect, false)
 })
 
-test('an unrelated settings change does not disturb a connected client or a running sign-in', async () => {
+test('renaming a connected device reports when the change takes effect without restarting', async () => {
   const h = harness()
   await h.controller.setConfig(config())
   await h.controller.beginSignIn()
   await h.controller.setConfig(config({ deviceName: 'Renamed' }))
   assert.equal(h.disconnects, 0)
-  assert.equal(h.state().kind, 'connected')
+  const state = h.state()
+  assert.match(state.kind === 'connected' ? state.notice ?? '' : '', /next time you connect/)
+  await h.controller.setConfig(config())
+  const restored = h.state()
+  assert.ok(restored.kind === 'connected' && !restored.notice)
 })
 
 test('a stored identity that is corrupt does not offer reconnect and is replaced at sign-in with a notice', async () => {

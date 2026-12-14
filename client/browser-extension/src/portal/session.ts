@@ -1,5 +1,6 @@
 import type { NetBirdClientHandle, SSOFlow } from '../shared/netbird-types.ts'
 import { refreshToken } from '../shared/oauth/refresh.ts'
+import { OAuthError } from '../shared/oauth/token.ts'
 import type { StoredIdentity } from './identity.ts'
 import { grantFor, type Grant, type SessionStore } from './session-store.ts'
 import type { AuthResult } from './signin-controller.ts'
@@ -12,6 +13,7 @@ const EXPIRED = 'Your session expired. Sign in again to reconnect this device.'
 interface SessionDeps {
   client: Pick<NetBirdClientHandle, 'sessionDeadline' | 'extendAuthSession'>
   store: SessionStore
+  allowInsecureHttp: boolean
   flow: (device: boolean) => Promise<SSOFlow>
   changed: () => void
   end: (forget: boolean, notice: string) => void
@@ -24,6 +26,7 @@ interface Active {
   grant?: Grant
   attempted: boolean
   busy: boolean
+  silent?: Promise<void>
 }
 
 export class SessionManager {
@@ -95,11 +98,15 @@ export class SessionManager {
     // Keep an expiry timer even while the IdP or management is pending. Cap long browser timers.
     const delay = near ? (remaining % MINUTE || MINUTE) : Math.min(remaining - LEAD, 2 ** 31 - 1)
     this.timer = setTimeout(() => this.schedule(active), delay)
-    if (silent && active.grant) void this.renew(active, { grant: active.grant })
+    if (silent && active.grant) active.silent = this.renew(active, { grant: active.grant })
   }
 
   async extend(flow: SSOFlow, result: AuthResult): Promise<void> {
-    if (this.active && !this.active.busy) await this.renew(this.active, { flow, result })
+    const active = this.active
+    if (!active) return
+    if (active.silent) await active.silent
+    if (!this.live(active) || active.busy || this.minutes === undefined) return
+    await this.renew(active, { flow, result })
   }
 
   private live(active: Active): boolean {
@@ -123,10 +130,12 @@ export class SessionManager {
       }
       await this.deps.store.check(owner)
       if (!this.live(active)) return
-      const result = 'result' in request ? request.result : await refreshToken(flow, request.grant.token, active.abort.signal)
+      const result = 'result' in request
+        ? request.result
+        : await refreshToken(flow, request.grant.token, active.abort.signal, fetch, this.deps.allowInsecureHttp)
       if (!this.live(active)) return
       if (result.subject !== owner.subject) return this.end(true, 'The account changed. Sign in again to register this device.')
-      active.grant = grantFor(flow, result.refreshToken)
+      active.grant = grantFor(flow, result.refreshToken) ?? active.grant
       await this.save(active) // A rotated grant must be durable before its JWT is used.
       if (!this.live(active)) return
       const { deadline } = await this.deps.client.extendAuthSession(result.jwt)
@@ -140,14 +149,17 @@ export class SessionManager {
       const code = (e as { code?: string } | null)?.code
       if (code === 'account_changed') return this.end(true, 'The account changed. Sign in again to register this device.')
       if (code === 'FailedPrecondition' || code === 'NotFound') return this.end(false, EXPIRED)
-      active.grant = undefined
-      try {
-        await this.save(active)
-      } catch {
-        if (this.active === active) this.end(false, 'Could not update your session. Sign in again.')
+      if ('grant' in request && e instanceof OAuthError && e.code === 'idp_error') {
+        active.grant = undefined
+        try {
+          await this.save(active)
+        } catch {
+          if (this.active === active) this.end(false, 'Could not update your session. Sign in again.')
+        }
       }
       if ('result' in request) throw new Error('Session extension failed. Try signing in again.')
     } finally {
+      active.silent = undefined
       active.busy = false
       this.schedule(active)
     }

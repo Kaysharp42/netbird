@@ -77,11 +77,12 @@ device flow, with a "Use device code instead" button to force device flow).
      <https://learn.microsoft.com/entra/identity-platform/v2-oauth2-device-code>),
      so the extension opens `verification_uri` and displays `user_code`
      separately. That is expected.
-   - Entra's documented device-flow denial error is `authorization_declined`,
-     while the extension maps RFC 8628 `access_denied`. If a test user denies
-     the device sign-in, expect the extension to show a generic
-     `idp_error` ("Sign-in failed: ...") rather than the dedicated denied
-     message; record it as an observation, not a new extension requirement.
+   - Entra's documented device-flow denial error is `authorization_declined`;
+     the extension maps both that and RFC 8628 `access_denied` to its
+     `access_denied` error code. If a test user denies the device sign-in,
+     expect the dedicated denied message ("Sign-in was denied: ..." with
+     Entra's description, or "the sign-in request was denied" if none was
+     returned), not a generic `idp_error`.
    - The extension polls the token endpoint from an extension page. The CORS /
      Origin discussion under Option B also applies to the device endpoint and
      token polling; if polling is blocked by a token-endpoint Origin check,
@@ -90,7 +91,13 @@ device flow, with a "Use device code instead" button to force device flow).
 
 ### Option B: PKCE authorization code flow
 
-1. In Entra admin center > **App registrations** > the NetBird client app >
+1. Note on extension ID before registering the redirect URI: the manifest has
+   no fixed `key` yet, so an unpacked build's ID is derived from its loaded
+   path and changes if the path changes. Load the unpacked build from one
+   fixed path first, read the extension ID from `edge://extensions`, and
+   register that exact `<extension-id>` redirect URI. Keep loading the build
+   from that same path for the PKCE checks.
+2. In Entra admin center > **App registrations** > the NetBird client app >
    **Authentication** > **Add a platform** (or the platform already used),
    add redirect URI:
 
@@ -98,7 +105,7 @@ device flow, with a "Use device code instead" button to force device flow).
 
    It must match exactly (case and trailing slash). Only the URI for the
    current `<extension-id>` should be registered; remove stale unpacked IDs.
-2. Platform type: Microsoft Learn does not name `chromiumapp.org` or browser
+3. Platform type: Microsoft Learn does not name `chromiumapp.org` or browser
    extensions in its platform guidance. Two choices are plausible, and this
    needs an empirical check:
    - **Mobile and desktop applications** with a custom redirect URI. Microsoft
@@ -113,7 +120,7 @@ device flow, with a "Use device code instead" button to force device flow).
      exchange with a CORS/Origin error (B2). A given redirect URI can only
      have one type, so remove the Mobile/desktop entry before adding it as SPA
      (or set `replyUrlsWithType` in the app manifest).
-3. CORS implication for the token endpoint (important for B1/B2):
+4. CORS implication for the token endpoint (important for B1/B2):
    - The extension exchanges the code at
      `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token` using
      `fetch` from an extension page, with `Content-Type:
@@ -135,7 +142,7 @@ device flow, with a "Use device code instead" button to force device flow).
      re-authentication, often silent in a top-level frame, required daily),
      while native/public-client refresh tokens are long-lived. Record which
      platform and lifetime you observe.
-4. Keep the NetBird PKCE flow configured in management with:
+5. Keep the NetBird PKCE flow configured in management with:
    - authorization endpoint:
      `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/authorize`
    - token endpoint:
@@ -148,7 +155,7 @@ device flow, with a "Use device code instead" button to force device flow).
    - The extension uses `chrome.identity.getRedirectURL()` regardless of the
      desktop redirect URLs in the management PKCE config; the Entra app
      registration is what has to allow the `chromiumapp.org` URI.
-5. If B1 and B2 both fail token redemption with Entra Origin errors, record the
+6. If B1 and B2 both fail token redemption with Entra Origin errors, record the
    exact Entra error/trace ID privately and use Option A device flow for M1
    verification. Do not work around it by adding a client secret or putting a
    secret in the extension.
@@ -274,10 +281,14 @@ build must be rejected.
 3. Test **Stay signed in on this device** (checkbox in the portal): with it
    enabled the refresh grant is saved in `chrome.storage.local` so it survives
    an Edge restart; with it disabled the grant lives in session storage only
-   and the portal should require sign-in after the browser restarts. The JWT
-   itself is never persisted; only the refresh-token/session record allowed
-   by the threat model is present (inspect via Edge DevTools > Application >
-   Extension Storage; do not copy values out).
+   and is gone after the browser restarts. Losing the grant only loses silent
+   refresh: the saved device identity remains, so after an Edge restart the
+   user can still click **Reconnect** with that identity while the peer
+   session is valid, and a later session extension needs interactive sign-in
+   (**Sign in to extend**). The JWT itself is never persisted; only the
+   refresh-token/session record allowed by the threat model is present
+   (inspect via Edge DevTools > Application > Extension Storage; do not copy
+   values out).
 4. To test the unrecoverable path, revoke the user's sessions/consent for the
    app in Entra (or let a SPA refresh token age out; SPA refresh tokens expire
    after 24 hours per Microsoft Learn) and let the session expire. Expect the
@@ -325,6 +336,32 @@ build must be rejected.
    "Sign-out cleanup failed", retry forgetting the device and check extension
    permissions.
 
+### 3.10 Reload keeps the same peer
+
+Run this check twice: once with **Stay signed in on this device** checked, and
+once unchecked (sign out/forget and sign in fresh for each variant).
+
+1. Sign in and connect. In the NetBird dashboard, note the peer shown under the
+   device name and its public key so you can compare them before and after
+   (do not commit the public key or copy peers).
+2. Reload the portal tab (reload the page or close and reopen the portal).
+   Reconnect if the portal asks. Confirm the dashboard still shows the same
+   peer and public key, with no new peer created.
+3. Fully quit Edge (close all windows for the profile, wait for the process to
+   exit), then reopen Edge and the portal.
+   - With **Stay signed in** on, the portal has the saved refresh grant and can
+     reconnect/extend as configured.
+   - With **Stay signed in** off, the refresh grant is not restored, but the
+     saved device identity is; the portal offers **Reconnect**.
+4. Click **Reconnect** (and finish sign-in with the same user only if
+   management reports the peer session is no longer valid). Confirm the
+   dashboard still shows the same peer name and public key, with no new peer
+   created.
+5. Record Pass/Fail for each variant in the results table. A new peer here
+   means the saved identity was not reused (for example the profile was
+   cleared, the management URL changed, or the sign-in used a different
+   account).
+
 ## 4. Extension error code table
 
 Codes come from `src/shared/oauth/token.ts` (`OAuthError.code`) and
@@ -346,14 +383,14 @@ start errors. Use this table to map what the portal shows to the likely cause.
 | `redirect_mismatch` | PKCE | Returned URL's origin/path is not exactly `https://<extension-id>.chromiumapp.org/`; or wrong/invalid redirect URI returned. | Verify `<extension-id>` matches `chrome.identity.getRedirectURL()` and the Entra app registration; check for stale unpacked extension IDs or proxy/redirect interference. |
 | `state_mismatch` | PKCE | `state` missing, duplicated, or different from the one sent (login CSRF, stale window, multi-tab interference, tampered redirect). | Retry one sign-in at a time; ensure only one portal tab/sign-in is active; investigate if it repeats. |
 | `missing_code` | PKCE | Redirect returned without `code` (for example wrong response_mode/platform response). | Check authorize response configuration and retry; compare with Entra error returned. |
-| `idp_error` | PKCE/device | IdP returned an OAuth error (e.g. `access_denied`, `login_required`, `interaction_required`, `consent_required`, `invalid_client`, `invalid_scope`, `AADSTS...`, `authorization_declined` from Entra device flow). | Read the safe error text/`AADSTS` code in private notes: consent usually needs admin/user consent; `invalid_client`/`AADSTS7000218` checks public client setting; `AADSTS50011` checks redirect URI; policy blocks are admin-side. For device denial, Entra's `authorization_declined` shows here generically. |
+| `idp_error` | PKCE/device | IdP returned an OAuth error (e.g. `access_denied`, `login_required`, `interaction_required`, `consent_required`, `invalid_client`, `invalid_scope`, `AADSTS...`). | Read the safe error text/`AADSTS` code in private notes: consent usually needs admin/user consent; `invalid_client`/`AADSTS7000218` checks public client setting; `AADSTS50011` checks redirect URI; policy blocks are admin-side. |
 | `network_error` | PKCE/device | Token/device endpoint fetch failed (DNS/TLS/network/proxy, host permission missing, CORS/Origin blocked before a response). | Check connectivity, grant permission for the IdP origin, and record any CORS/AADSTS error. If Entra Origin mismatch, try the other PKCE platform type (Section 2 Option B) or use device flow. |
 | `token_exchange_failed` | PKCE/device | Token endpoint returned HTTP error/unreadable non-JSON, e.g. `invalid_grant` (bad/expired code, PKCE verifier mismatch, redirect mismatch), `invalid_client`, `AADSTS9002326`, `AADSTS9002327`, `AADSTS7000218`, or a 5xx proxy page. | Re-run a fresh flow; verify client ID, redirect URI, PKCE S256, public client/no secret, app platform type and Origin handling. For Entra Origin errors see Option B caveat. Check admin consent and that the token endpoint is not misconfigured. |
 | `invalid_token` | PKCE/device | Token missing (`useIDToken` expects `id_token` but none returned, or access token missing), not a well-formed JWT, no `sub`, or malformed/missing `exp`. | Check NetBird management `useIDToken`/scope (`openid` needed for ID token) and that Entra returns tokens for the requested audience/resource; verify management is using the expected app/API. |
 | `audience_mismatch` | PKCE/device | Token `aud` does not contain NetBird `audience`, or `client_id` when audience is empty. | Align NetBird `audience` with the Entra API scope/app ID URI (or use an ID-token flow with empty audience where client ID is `aud`); check `useIDToken` matches the token whose audience is configured. |
 | `token_expired` | PKCE/device | Token `exp` is in the past (clock skew > 60 s or already-expired token). | Check device clock/time sync; retry; inspect IdP token lifetime policy. |
 | `nonce_mismatch` | PKCE (ID token) | ID token `nonce` claim does not match the nonce sent for this sign-in (stale/mixed response or mock/config mismatch). | Retry one sign-in at a time; verify IdP honors `nonce` on ID tokens; check management `useIDToken` config. |
-| `access_denied` | Device | User or admin denied consent/sign-in (RFC 8628 `access_denied`; mock uses this; Entra may send `authorization_declined` which maps to `idp_error`). | User retries and approves; admin grants consent if policy requires it. |
+| `access_denied` | Device | User or admin denied consent/sign-in: RFC 8628 `access_denied` (mock uses this) or Entra's `authorization_declined`; both map to `access_denied` and the dedicated "Sign-in was denied: ..." / "the sign-in request was denied" message. | User retries and approves; admin grants consent if policy requires it. |
 | `expired_token` | Device | Device code expired before approval (Entra default 15 minutes) or local `expires_in` elapsed. | Restart device code sign-in and complete promptly; check IdP policy/lifetime. |
 | `timeout` | PKCE / client | Sign-in window or management/client start exceeded its timeout (PKCE default 300 s). | Retry; check connectivity to management/IdP; if it repeats, record whether the window or client start timed out. |
 | `aborted` | PKCE/device | User clicked Cancel or the portal/sign-in was torn down. | Expected when cancelled; retry if unintended. |
@@ -383,6 +420,8 @@ from private notes if needed.
 | 7 | Conditional Access block | Sign-in fails safely; no client/peer | |
 | 8 | Wrong account / account switch | Identity replaced; new peer; old peer not reused | |
 | 9 | Session extension / reconnect at expiry | Tunnel extends or re-prompts; same peer | |
-| 10 | Sign out | Client stops; tokens cleared; no tunnel fetch | |
-| 11 | Forget device / reset | Identity wiped; next sign-in new peer; permissions cleaned | |
-| 12 | Error mapping observed (codes seen) | Listed codes map to table causes/fixes | |
+| 10 | Reload portal tab, then restart Edge; Stay signed in ON; Reconnect | Same peer/public key; no new peer | |
+| 11 | Reload portal tab, then restart Edge; Stay signed in OFF; Reconnect | Same peer/public key; no new peer; silent refresh unavailable | |
+| 12 | Sign out | Client stops; tokens cleared; no tunnel fetch | |
+| 13 | Forget device / reset | Identity wiped; next sign-in new peer; permissions cleaned | |
+| 14 | Error mapping observed (codes seen) | Listed codes map to table causes/fixes | |

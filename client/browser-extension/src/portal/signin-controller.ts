@@ -87,6 +87,7 @@ export class SignInController {
   private readonly deps: SignInDeps
   readonly session?: SessionManager
   private owner?: StoredIdentity
+  private connectedDeviceName?: string
   private extending = false
   private forceAccountPrompt = false
   private stopping = false
@@ -96,14 +97,15 @@ export class SignInController {
     if (deps.sessions) {
       this.session = new SessionManager({
         ...deps.sessions,
+        allowInsecureHttp: deps.allowHttp,
         flow: async (device) => {
           const url = this.config.managementURL
           if (!url) throw new Error('Missing server')
           const flow = await this.fetchFlow(url, device)
-          if ((await this.missingOrigins(url, requiredOrigins(flow, false))).length) throw new Error('Missing host access')
+          if ((await this.missingOrigins(url, requiredOrigins(flow, deps.allowHttp))).length) throw new Error('Missing host access')
           return flow
         },
-        changed: () => deps.onState(this.current),
+        changed: () => deps.onState(this.state),
         end: (forget, notice) => {
           // Like the daemon, ask the IdP to prompt on the next attempt after an account mismatch.
           this.forceAccountPrompt = forget
@@ -114,6 +116,10 @@ export class SignInController {
   }
 
   get state(): SignInState {
+    if (this.current.kind === 'connected' && this.connectedDeviceName !== this.config.deviceName) {
+      const notice = [this.current.notice, 'The new device name applies the next time you connect.'].filter(Boolean).join(' ')
+      return { ...this.current, notice }
+    }
     return this.current
   }
 
@@ -121,7 +127,7 @@ export class SignInController {
     const next = reduce(this.current, event)
     if (next === this.current) return false
     this.current = next
-    this.deps.onState(next)
+    this.deps.onState(this.state)
     return true
   }
 
@@ -145,6 +151,7 @@ export class SignInController {
    */
   async setConfig(config: PortalConfig): Promise<void> {
     const urlChanged = config.managementURL !== this.config.managementURL
+    const renamed = config.deviceName !== this.config.deviceName
     const hadURL = this.config.managementURL !== undefined
     this.config = config
     if (urlChanged) {
@@ -155,6 +162,8 @@ export class SignInController {
         const store = this.deps.sessions?.store
         if (store) await store.lock(() => store.clear(true))
       }
+    } else if (renamed && this.current.kind === 'connected') {
+      return this.deps.onState(this.state)
     } else if (this.current.kind !== 'not-configured' && this.current.kind !== 'ready') {
       return
     }
@@ -284,9 +293,10 @@ export class SignInController {
     if (run.signal.aborted) return
     this.owner = { v: 1, managementURL: url, kind: tokenKind, subject: result.subject, email: result.email, identity: resolved.identity }
 
+    this.connectedDeviceName = this.config.deviceName
     const started = await this.deps.client.connect({
       managementURL: url,
-      deviceName: this.config.deviceName,
+      deviceName: this.connectedDeviceName,
       credential: { kind: 'jwt', value: result.jwt },
       identity: resolved.identity,
     })
@@ -325,7 +335,8 @@ export class SignInController {
         return
       }
       this.owner = stored.value
-      const result = await this.deps.client.connect({ managementURL: url, deviceName: this.config.deviceName, identity: stored.value.identity })
+      this.connectedDeviceName = this.config.deviceName
+      const result = await this.deps.client.connect({ managementURL: url, deviceName: this.connectedDeviceName, identity: stored.value.identity })
       if (run.signal.aborted) {
         await this.deps.client.disconnect()
         return

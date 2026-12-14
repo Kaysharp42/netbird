@@ -6,6 +6,23 @@ const flow = { tokenEndpoint: 'https://idp.example/token', clientID: 'client', u
 const jwt = (aud: string) => `a.${btoa(JSON.stringify({ aud, sub: 'owner' }))}.b`
 const signal = new AbortController().signal
 
+test('only an explicit OAuth rejection on 400 or 401 invalidates the grant', async () => {
+  for (const [status, error, code] of [
+    [400, 'invalid_grant', 'idp_error'],
+    [401, 'invalid_client', 'idp_error'],
+    [400, undefined, 'token_exchange_failed'],
+    [503, 'invalid_grant', 'token_exchange_failed'],
+  ] as const) {
+    const send = async () => Response.json({ error, error_description: 'saved' }, { status })
+    await assert.rejects(refreshToken(flow, 'saved', signal, send), { code, message: 'could not refresh the session' })
+  }
+})
+
+test('a missing subject is an invalid token, not another owner', async () => {
+  const send = async () => Response.json({ id_token: `a.${btoa('{"aud":"aud"}')}.b` })
+  await assert.rejects(refreshToken(flow, 'saved', signal, send), { code: 'invalid_token' })
+})
+
 test('public refresh grant omits cookies and secret, rejects redirects, selects ID token and keeps unrotated grant', async () => {
   let request: Request | undefined
   const result = await refreshToken(flow, 'saved', signal, async (url, init) => {
