@@ -561,38 +561,46 @@ means, and dependencies. Task IDs are grouped by milestone.
   - Done when: large binary and SSE-style responses stream through the bridge
     without full buffering and abort releases resources.
   - Deps: T2.1.
-- **T2.3 HTML and CSS rewriting engine.**
+- **T2.3 Bounded HTML parser and closed static view builder.**
   - Owner: DeepSeek V4.1 Flash 1214 (`opencode-go/deepseek-v4.1-flash`).
-  - Work: rewrite base URL, anchors, forms, `src`, `srcset`, styles, CSS
-    `url()` and `@import`, meta refresh, enforce site CSP or reject the page,
-    encode original URLs for the portal router; thorough unit tests with
-    placeholder hosts.
-  - Done when: fixture pages and nested assets resolve only through the portal
-    and no absolute internal URL bypasses the router.
+  - Work: per `docs/portal-protocol.md`, parse explicit UTF-8 HTML without a
+    live DOM or resource loading; enforce MIME/nosniff/disposition and reject
+    CSP, framing, integrity or isolation policies and active/unsupported
+    markup; emit the bounded closed view records (text, link, image, form)
+    with validated portal action keys. No HTML rewriting, CSS, scripts or raw
+    HTML output; thorough unit tests with placeholder hosts.
+  - Done when: supported fixture documents produce only validated view records,
+    unsupported pages fail closed, and no site URL reaches the renderer.
   - Deps: T2.1.
-- **T2.4 Sandboxed renderer and bootstrap shim.**
+- **T2.4 Sandboxed static renderer and bootstrap handshake.**
   - Owner: DeepSeek V4.1 Flash 1214 (`opencode-go/deepseek-v4.1-flash`).
-  - Work: sandboxed iframe lifecycle, opaque-origin document loading,
-    postMessage protocol with strict validation, shims for `fetch`,
-    `XMLHttpRequest`, `WebSocket`, link and form navigation, streaming
-    response assembly, resource cleanup.
-  - Done when: fixture app JS runs with zero `chrome.*` access, requests and
-    navigations stay in the portal, and malformed messages are rejected.
+  - Work: packaged sandboxed iframe lifecycle, nonce-bound MessageChannel
+    handshake, strict message validation, `createElement`/`textContent`
+    rendering of the closed view, packaged link/form intents, image blob
+    lifecycle and cleanup. No site JavaScript, dynamic markup, fetch/XHR/WS
+    shims or renderer-selected URLs in the static MVP.
+  - Done when: fixture views render with zero `chrome.*` access, intents stay
+    in the portal, malformed or replayed messages are rejected, and supported
+    browser behavior is verified in Edge before enabling.
   - Deps: T2.2, T2.3, T0.7.
 - **T2.5 Portal request layer, cookies, and redirects.**
   - Owner: DeepSeek V4.1 Flash 1214 (`opencode-go/deepseek-v4.1-flash`).
   - Work: wire portal to the Go streaming API, per-site cookie jar with
     attributes, redirect handling, auth headers, caching headers policy,
-    request cancellation on navigation, downloads to blob URLs.
+    request cancellation on navigation, and a reviewed save-only download path
+    or explicit denial.
   - Done when: fixture login flow sets and sends cookies, redirects work
     without leaking tunneled URLs, and navigation cancels stale requests.
   - Deps: T2.2, T2.3.
-- **T2.6 WebSocket shim over `dialWebSocket`.**
+- **T2.6 WebSocket adapter (gated; not in the static MVP).**
   - Owner: DeepSeek V4.1 Flash 1214 (`opencode-go/deepseek-v4.1-flash`).
-  - Work: bridge sandbox `WebSocket` to the WASM `dialWebSocket` interface,
-    text and binary frames, close codes, error propagation, cleanup.
-  - Done when: fixture echo server round-trips text and binary messages and
-    closing the tab closes the tunnel WebSocket.
+  - Work: only after a separately reviewed packaged-adapter architecture
+    approves WebSocket use, bridge that packaged functionality to the WASM
+    WebSocket transport per `docs/portal-protocol.md` (bounded handshake,
+    reads, frames, cancellation, cleanup). Otherwise keep the renderer without
+    WebSocket access and record the task as deferred.
+  - Done when: either a reviewed packaged adapter passes bounded text/binary
+    tests and cleanup, or the static MVP explicitly denies WebSockets.
   - Deps: T2.4, T2.5.
 - **T2.7 Portal UI shell.**
   - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
