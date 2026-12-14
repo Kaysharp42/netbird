@@ -44,6 +44,8 @@ const (
 func main() {
 	js.Global().Set("NetBirdClient", js.FuncOf(netBirdClientConstructor))
 	js.Global().Set("netbirdGenerateVNCSessionKey", createGenerateVNCSessionKeyMethod())
+	js.Global().Set("netbirdGenerateIdentity", createGenerateIdentityMethod())
+	js.Global().Set("getSSOFlow", createGetSSOFlowMethod())
 
 	select {}
 }
@@ -74,6 +76,12 @@ func parseClientOptions(jsOptions js.Value) (netbird.Options, error) {
 	if privateKey := jsOptions.Get("privateKey"); !privateKey.IsNull() && !privateKey.IsUndefined() {
 		options.PrivateKey = privateKey.String()
 	}
+
+	identity, err := parseIdentity(jsOptions.Get("identity"))
+	if err != nil {
+		return options, err
+	}
+	options.Identity = identity
 
 	if mgmtURL := jsOptions.Get("managementURL"); !mgmtURL.IsNull() && !mgmtURL.IsUndefined() {
 		mgmtURLStr := mgmtURL.String()
@@ -598,7 +606,8 @@ func getStatusOverview(client *netbird.Client) (nbstatus.OutputOverview, error) 
 
 	pbFullStatus := fullStatus.ToProto()
 
-	return nbstatus.ConvertToStatusOutputOverview(pbFullStatus, nbstatus.ConvertOptions{}), nil
+	opts := nbstatus.ConvertOptions{SessionExpiresAt: client.SessionDeadline()}
+	return nbstatus.ConvertToStatusOutputOverview(pbFullStatus, opts), nil
 }
 
 // createStatusMethod creates the status method that returns JSON
@@ -875,6 +884,9 @@ func createClientObject(client *netbird.Client) js.Value {
 	obj["getSyncResponse"] = createGetSyncResponseMethod(client)
 	obj["setLogLevel"] = createSetLogLevelMethod(client)
 	obj["startCapture"] = createStartCaptureMethod(client)
+	obj["identity"] = createIdentityMethod(client)
+	obj["extendAuthSession"] = createExtendAuthSessionMethod(client)
+	obj["sessionDeadline"] = createSessionDeadlineMethod(client)
 
 	capStart, capStop := captureMethods(client)
 	obj["capture"] = capStart
@@ -973,8 +985,9 @@ func netBirdClientConstructor(_ js.Value, args []js.Value) any {
 				log.Warnf("Failed to initialize logging: %v", err)
 			}
 
-			log.Infof("Creating NetBird client with options: deviceName=%s, hasJWT=%v, hasSetupKey=%v, mgmtURL=%s",
-				options.DeviceName, options.JWTToken != "", options.SetupKey != "", options.ManagementURL)
+			log.Infof("Creating NetBird client with options: deviceName=%s, hasJWT=%v, hasSetupKey=%v, hasIdentity=%v",
+				options.DeviceName, options.JWTToken != "", options.SetupKey != "", options.Identity != nil)
+			log.Debugf("Management URL: %s", options.ManagementURL)
 
 			client, err := netbird.New(options)
 			if err != nil {

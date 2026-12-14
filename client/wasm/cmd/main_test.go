@@ -3,9 +3,158 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"syscall/js"
 	"testing"
+
+	netbird "github.com/netbirdio/netbird/client/embed"
 )
+
+func newJSObject(fields map[string]any) js.Value {
+	obj := js.Global().Get("Object").New()
+	for k, v := range fields {
+		obj.Set(k, v)
+	}
+	return obj
+}
+
+func identityObject(t *testing.T) (js.Value, netbird.Identity) {
+	t.Helper()
+	id, err := netbird.GenerateIdentity()
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	return identityToJS(id), id
+}
+
+func TestParseIdentity(t *testing.T) {
+	t.Run("absent is not an error", func(t *testing.T) {
+		for _, v := range []js.Value{js.Undefined(), js.Null()} {
+			id, err := parseIdentity(v)
+			if err != nil || id != nil {
+				t.Errorf("got %v, %v; want nil, nil", id, err)
+			}
+		}
+	})
+
+	t.Run("round trip", func(t *testing.T) {
+		obj, want := identityObject(t)
+		got, err := parseIdentity(obj)
+		if err != nil {
+			t.Fatalf("parse identity: %v", err)
+		}
+		if *got != want {
+			t.Error("parsed identity differs from the exported one")
+		}
+		if err := got.Validate(); err != nil {
+			t.Errorf("round-tripped identity invalid: %v", err)
+		}
+	})
+
+	t.Run("malformed identities are rejected without echoing key material", func(t *testing.T) {
+		const secret = "super-secret-key-material"
+		for name, fields := range map[string]map[string]any{
+			"unknown version": {"version": 2, "wireguardKey": secret, "authKey": secret, "sshKey": secret},
+			"string version":  {"version": "1", "wireguardKey": secret, "authKey": secret, "sshKey": secret},
+			"no version":      {"wireguardKey": secret, "authKey": secret, "sshKey": secret},
+			"no wireguard":    {"version": 1, "authKey": secret, "sshKey": secret},
+			"no auth":         {"version": 1, "wireguardKey": secret, "sshKey": secret},
+			"no ssh":          {"version": 1, "wireguardKey": secret, "authKey": secret},
+			"number key":      {"version": 1, "wireguardKey": 5, "authKey": secret, "sshKey": secret},
+		} {
+			_, err := parseIdentity(newJSObject(fields))
+			if err == nil {
+				t.Errorf("%s: expected an error", name)
+				continue
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s: error leaks key material: %v", name, err)
+			}
+		}
+		for _, v := range []js.Value{js.ValueOf("a string"), js.ValueOf(1), js.ValueOf(true)} {
+			if _, err := parseIdentity(v); err == nil {
+				t.Errorf("%v should be rejected", v)
+			}
+		}
+	})
+}
+
+func TestParseClientOptionsIdentity(t *testing.T) {
+	obj, want := identityObject(t)
+	jsOptions := newJSObject(map[string]any{"identity": obj, "managementURL": "https://mgmt.example"})
+	options, err := parseClientOptions(jsOptions)
+	if err != nil {
+		t.Fatalf("parse options: %v", err)
+	}
+	if options.Identity == nil || *options.Identity != want {
+		t.Error("identity option was not carried through")
+	}
+
+	if _, err := parseClientOptions(newJSObject(map[string]any{"identity": newJSObject(map[string]any{"version": 9})})); err == nil {
+		t.Error("an unknown identity version must be rejected")
+	}
+
+	options, err = parseClientOptions(js.Global().Get("Object").New())
+	if err != nil || options.Identity != nil {
+		t.Errorf("no identity option should leave Identity nil, got %v, %v", options.Identity, err)
+	}
+}
+
+func TestParseSSOFlowRequest(t *testing.T) {
+	obj, id := identityObject(t)
+
+	req, err := parseSSOFlowRequest([]js.Value{newJSObject(map[string]any{
+		"managementURL": "https://mgmt.example", "identity": obj, "preferDevice": true, "sessionExtend": true,
+	})})
+	if err != nil {
+		t.Fatalf("parse request: %v", err)
+	}
+	if req.managementURL != "https://mgmt.example" || !req.forceDevice || !req.sessionExtend || req.identity == nil || *req.identity != id {
+		t.Errorf("unexpected request: %+v", req)
+	}
+
+	req, err = parseSSOFlowRequest([]js.Value{newJSObject(map[string]any{"managementURL": "https://m", "forceDevice": true})})
+	if err != nil || !req.forceDevice || req.identity != nil {
+		t.Errorf("forceDevice alias: %+v, %v", req, err)
+	}
+
+	req, err = parseSSOFlowRequest([]js.Value{newJSObject(map[string]any{"managementURL": "https://m", "preferDevice": false})})
+	if err != nil || req.forceDevice {
+		t.Errorf("false must stay false: %+v, %v", req, err)
+	}
+
+	for name, args := range map[string][]js.Value{
+		"no args":           nil,
+		"not an object":     {js.ValueOf("https://m")},
+		"no url":            {newJSObject(nil)},
+		"empty url":         {newJSObject(map[string]any{"managementURL": ""})},
+		"url not string":    {newJSObject(map[string]any{"managementURL": 5})},
+		"bad bool":          {newJSObject(map[string]any{"managementURL": "https://m", "preferDevice": "yes"})},
+		"bad identity":      {newJSObject(map[string]any{"managementURL": "https://m", "identity": newJSObject(nil)})},
+		"bad sessionExtend": {newJSObject(map[string]any{"managementURL": "https://m", "sessionExtend": 1})},
+	} {
+		if _, err := parseSSOFlowRequest(args); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+func TestSSOFlowRejection(t *testing.T) {
+	r := ssoFlowRejection(fmt.Errorf("wrapped: %w", &netbird.SSOFlowError{Code: netbird.SSOErrClientSecret, Err: netbird.ErrClientSecretNotSupported}))
+	if got := r.Get("code").String(); got != "client_secret" {
+		t.Errorf("code = %q, want client_secret", got)
+	}
+	if got := r.Get("message").String(); !strings.Contains(got, "client secret") {
+		t.Errorf("message = %q", got)
+	}
+
+	r = ssoFlowRejection(errors.New("boom"))
+	if got := r.Get("code").String(); got != "management_error" {
+		t.Errorf("code = %q, want management_error", got)
+	}
+}
 
 // TestParseClientOptionsBooleans covers the boolean options against the value
 // kinds a JS caller can pass: js.Value.Bool panics on anything but a boolean,

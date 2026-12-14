@@ -183,7 +183,7 @@ func startSignal(t *testing.T, register bool) string {
 	return lis.Addr().String()
 }
 
-func startManagement(t *testing.T, signalAddr string) (string, store.Store) {
+func startManagement(t *testing.T, signalAddr string, mutate ...func(*config.Config)) (string, store.Store) {
 	t.Helper()
 
 	cfg := &config.Config{
@@ -200,6 +200,9 @@ func startManagement(t *testing.T, signalAddr string) (string, store.Store) {
 		},
 		Datadir:    t.TempDir(),
 		HttpConfig: nil,
+	}
+	for _, m := range mutate {
+		m(cfg)
 	}
 
 	lis, err := net.Listen("tcp", "localhost:0")
