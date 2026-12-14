@@ -170,6 +170,43 @@ Proposed flow, reusing the same provider config the desktop client uses:
 6. Sign out clears stored tokens and identity and stops the client. A reset
    action deletes the peer identity so the next sign-in enrolls a fresh device.
 
+### Microsoft Entra ID
+
+The organization signs in with Microsoft, so Entra ID is the expected IdP. The
+extension does not hardcode Microsoft endpoints: management already returns the
+configured authorization, device, and token endpoints through the gRPC calls
+above, and the extension uses whatever it receives. Desktop NetBird can already
+sign in against Entra through management, so the extension reuses that same
+configuration.
+
+What differs from the desktop client is the OAuth client surface:
+
+- PKCE: Entra must accept the extension redirect URI
+  `https://<extension-id>.chromiumapp.org/` on the NetBird client app
+  registration (and the NetBird PKCE flow config). Extension ID must be stable
+  (manifest `key` for unpacked builds, store ID once published). The app
+  registration is a public client (no secret) or the management config carries
+  no secret; the extension rejects a secret-bearing config.
+- Device flow: Entra requires "Allow public client flows" on the app
+  registration and NetBird management configured with the device authorization
+  flow. Then no redirect URI change is needed. The admin enablement is a single
+  toggle on the existing app registration.
+- Conditional Access and MFA policies apply to the Microsoft sign-in normally,
+  whether the user signs in through `launchWebAuthFlow` or the device code page.
+  If policy blocks the extension user agent or the public client, that shows up
+  as a sign-in error and is an admin-side policy change, not extension code.
+- Token audience and ID-token selection follow the management-provided config
+  (`audience`, `useIDToken`), same validation desktop performs.
+
+Both flows stay in scope. At runtime the extension asks management for the PKCE
+flow first and falls back to device flow, with a "use device code" option like
+desktop's `forceDeviceAuth`. Admin checklist for Entra, one of:
+
+1. Enable device authorization flow for the existing NetBird client app and
+   allow public client flows on the app registration. No redirect URI changes.
+2. Register `https://<extension-id>.chromiumapp.org/` as a redirect URI on
+   the NetBird client app and keep the PKCE flow configured.
+
 Prerequisites that depend on the IdP deployment (see Open questions):
 
 - For PKCE: the IdP application must allow the extension redirect URI
@@ -276,17 +313,22 @@ are available on this machine.
 
 ## Open questions
 
-1. **IdP and management deployment.** NetBird cloud with embedded IdP, or
-   self-hosted with Zitadel, Keycloak, Entra ID, Auth0, or another provider?
-   Can an admin add `https://<extension-id>.chromiumapp.org/` as a redirect URI
-   for the NetBird CLI client, or is device authorization flow enabled? This
-   decides whether PKCE, device flow, or both can ship. For hosted NetBird
-   cloud the CLI redirect URLs come from the embedded IdP configuration, which
-   we do not control from the extension.
-2. **First target site or app.** Needed to scope the renderer and rewrite rules
-   for M2. Static dashboards and simple forms are straightforward; apps with
-   service workers, strict CSP, or OAuth redirects inside the app need specific
-   handling.
+1. **Entra setup for the extension.** The IdP is Microsoft Entra ID. Still
+   unknown: whether NetBird is cloud-hosted or self-hosted, whether the Entra
+   app registration already has device authorization flow ("Allow public client
+   flows"), and whether an admin can register the extension redirect URI on it.
+   The extension discovers the rest from management at runtime. M0/M1 do not
+   block on this: both flows are implemented and the runtime picks what
+   management returns; the smoke test can use whichever flow the account
+   already supports.
+2. **First target site or app (not shared).** The internal domain is private
+   and stays out of the repository, configs, fixtures, and tests. The portal is
+   domain-agnostic: any hostname typed in the address bar resolves through
+   NetBird DNS and renders in the portal. Development and automated tests use
+   placeholder hosts (`.internal.example`, `.test`) and a local fixture site;
+   acceptance on the real site is done interactively by the user. Still useful
+   to know its rough shape (static pages, forms, SPA, embedded SSO) to size M2,
+   without naming it.
 3. **Where the Go changes live.** New WASM exports and the identity change in
    `client/embed` are generally useful. Propose them upstream as small PRs
    (after a discussion), or carry them only on the fork for now?
@@ -294,5 +336,17 @@ are available on this machine.
    Add-ons store listing? Store listing affects extension ID stability,
    review timeline, and permissions justification.
 5. **Session policy.** SSO login expiration configured on the management
-   account, and whether the IdP issues refresh tokens for the NetBird client
+   account, and whether Entra issues refresh tokens for the NetBird client
    scope. Determines how often interactive re-login is required.
+
+## Development testing without the private domain
+
+- Unit and integration tests target placeholder origins and a small local
+  fixture web app (static HTML, CSS, forms, fetch calls, a WebSocket echo)
+  served from a peer or a local netstack test harness.
+- The extension settings accept any management URL and device name, and no
+  hostname, tenant ID, or extension ID is committed. A local `dev.config.json`
+  ignored by git can hold personal values.
+- For end-to-end verification against the real management, the user builds
+  with their own management URL, signs in with Entra, and tests a chosen
+  internal URL interactively. Logs redact hostnames and tokens by default.
