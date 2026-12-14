@@ -210,14 +210,26 @@ test('expired_token from the IdP and local expires_in both stop polling', async 
   assert.equal(local.calls.length, 1, 'no token poll after the code expired')
 })
 
-test('access_denied stops the flow without leaking the device code', async () => {
-  const h = harness(deviceResponse(), [
-    json({ error: 'access_denied', error_description: `denied ${DEVICE_CODE}` }, 400),
+test('access_denied and authorization_declined stop the flow without leaking the device code', async () => {
+  for (const idpError of ['access_denied', 'authorization_declined']) {
+    const h = harness(deviceResponse(), [
+      json({ error: idpError, error_description: `denied ${DEVICE_CODE}` }, 400),
+    ])
+    const e = await failure(runDeviceFlow(flow(), h.opts))
+    assert.equal(e.code, 'access_denied', idpError)
+    assert.ok(!e.message.includes(DEVICE_CODE), idpError)
+    assert.equal(h.calls.length, 2, idpError)
+  }
+})
+
+test('polling interval and code lifetime are capped after slow_down and huge fields', async () => {
+  const h = harness(deviceResponse({ interval: 1e9, expires_in: 1e12 }), [
+    json({ error: 'slow_down' }, 400),
+    tokenSuccess(),
   ])
-  const e = await failure(runDeviceFlow(flow(), h.opts))
-  assert.equal(e.code, 'access_denied')
-  assert.ok(!e.message.includes(DEVICE_CODE))
-  assert.equal(h.calls.length, 2)
+  assert.equal((await runDeviceFlow(flow(), h.opts)).subject, 'user-1')
+  assert.deepEqual(h.sleeps, [60_000, 60_000])
+  assert.equal(h.codes[0]!.expiresAt, NOW_MS + 1_800_000)
 })
 
 test('other token errors are surfaced safely and redact the device code', async () => {

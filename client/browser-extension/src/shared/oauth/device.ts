@@ -39,7 +39,10 @@ export type DeviceFlow = Pick<
 /** RFC 8628 3.4. */
 const DEVICE_CODE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
 const DEFAULT_INTERVAL_SECONDS = 5
+const MAX_INTERVAL_SECONDS = 60
 const SLOW_DOWN_INCREMENT_MS = 5_000
+const MAX_INTERVAL_MS = MAX_INTERVAL_SECONDS * 1000
+const MAX_EXPIRES_IN_SECONDS = 30 * 60
 const REQUEST_TIMEOUT_MS = 30_000
 const MAX_TOKEN_BODY_CHARS = 64 * 1024
 
@@ -254,7 +257,7 @@ function parseDeviceAuthResponse(json: Record<string, unknown>): DeviceAuthoriza
     if (parsed === undefined) {
       throw new OAuthError('auth_flow_failed', 'device authorization response has an invalid polling interval')
     }
-    interval = parsed
+    interval = Math.min(parsed, MAX_INTERVAL_SECONDS)
   }
 
   const verificationUri = assertHttpsEndpoint(verificationUriRaw, 'verification URI').toString()
@@ -262,7 +265,14 @@ function parseDeviceAuthResponse(json: Record<string, unknown>): DeviceAuthoriza
   const verificationUriComplete =
     completeString === undefined ? undefined : assertHttpsEndpoint(completeString, 'verification URI').toString()
 
-  return { deviceCode, userCode, verificationUri, verificationUriComplete, expiresIn, interval }
+  return {
+    deviceCode,
+    userCode,
+    verificationUri,
+    verificationUriComplete,
+    expiresIn: Math.min(expiresIn, MAX_EXPIRES_IN_SECONDS),
+    interval,
+  }
 }
 
 type PollOutcome =
@@ -316,7 +326,7 @@ async function pollToken(
     const message = desc ? `device code expired: ${safeIdpText(desc, secrets)}` : 'the device code expired before sign-in completed'
     throw new OAuthError('expired_token', message)
   }
-  if (err === 'access_denied') {
+  if (err === 'access_denied' || err === 'authorization_declined') {
     const message = desc ? `sign-in was denied: ${safeIdpText(desc, secrets)}` : 'the sign-in request was denied'
     throw new OAuthError('access_denied', message)
   }
@@ -375,7 +385,7 @@ export async function runDeviceFlow(flow: DeviceFlow, opts: DeviceOptions): Prom
     const outcome = await pollToken(flow, token, auth.deviceCode, opts, secrets)
     if (outcome.kind === 'pending') continue
     if (outcome.kind === 'slow_down') {
-      intervalMs += SLOW_DOWN_INCREMENT_MS
+      intervalMs = Math.min(intervalMs + SLOW_DOWN_INCREMENT_MS, MAX_INTERVAL_MS)
       continue
     }
 
