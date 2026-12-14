@@ -115,7 +115,7 @@ IdP, and load an internal site that only exists inside the NetBird network.
    and form submits so navigation stays in the portal.
 4. **Portal request layer**. Rewrites URLs in HTML and CSS (including
    `srcset`, inline style, `url()`, `@import`), maintains a per-site cookie
-   jar, strips site CSP, follows or surfaces redirects, and calls the WASM
+   jar, preserves site policies, checks each redirect, and calls the WASM
    request API. Needs binary-safe streaming responses.
 5. **Popup and options pages**. Sign in/out, connection status, management URL
    configuration, device name, clear profile state. They talk to the portal tab
@@ -325,6 +325,11 @@ are available on this machine.
   the peer.
 
 ### M2: Portal browsing MVP for a target app
+
+[Portal protocol](docs/portal-protocol.md) governs implementation. Block content
+whose security policies cannot be enforced. Active site scripts and general
+renderer networking remain gated pending a compatibility decision and review.
+Static fixture success alone does not establish private-app compatibility.
 
 - Go: streaming binary request API.
 - Extension: address bar, sandboxed renderer, HTML/CSS rewriting, fetch/XHR
@@ -559,7 +564,7 @@ means, and dependencies. Task IDs are grouped by milestone.
 - **T2.3 HTML and CSS rewriting engine.**
   - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: rewrite base URL, anchors, forms, `src`, `srcset`, styles, CSS
-    `url()` and `@import`, meta refresh, strip site CSP meta and headers,
+    `url()` and `@import`, meta refresh, enforce site CSP or reject the page,
     encode original URLs for the portal router; thorough unit tests with
     placeholder hosts.
   - Done when: fixture pages and nested assets resolve only through the portal

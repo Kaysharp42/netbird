@@ -1,35 +1,20 @@
 # Portal protocol v2 (T2.1)
 
-Proposed contract for T2.2–T2.9, not a description of shipped behavior.
-[PLAN M2](../PLAN.md#m2-portal-browsing-mvp-for-a-target-app) is the goal;
-the [threat model](threat-model.md#4-checklist) sets the minimum controls.
-When they conflict, block the operation. In particular **do not strip site
-policies or execute downloaded code**. The first supported view is a static,
-same-origin document with packaged interaction handlers. An app requiring
-arbitrary JS, remote styles or a different origin is a compatibility failure,
-not M2 acceptance. Changing that boundary needs a separate security and MV3
-distribution review.
+Proposed T2.2–T2.9 contract. The [threat model](threat-model.md) takes
+precedence over [PLAN M2](../PLAN.md): **never strip site policies or run
+downloaded code**. Static same-origin views with packaged handlers cannot
+satisfy active-app acceptance. Deny unsupported operations.
 
-## Interfaces and ownership
+The portal owns the client, policy, generations, history, cookies and handles.
+Replace `messages.ts` v1; never expose `toResponseView`, raw responses or Go
+errors (F-4). Keep `proxyRequest` unchanged, never a fallback (30 s, buffered
+1 MiB, string body, first header value, implicit redirects).
 
-The portal owns the client, policy, document generation, history, cookie jar
-and all handles. The renderer gets none of those capabilities. There are two
-different interfaces: privileged calls on `NetBirdClientHandle` and a narrower
-structured-clone protocol on one document port. Never relay objects verbatim.
+## Go ↔ portal: one HTTP exchange
 
-Keep `client/wasm/internal/http/http.go`'s `proxyRequest` compatible for other
-callers. Its string body, first header value, implicit redirects and silent
-1 MiB cutoff make it unsuitable even for a fallback. Retire the v1
-`src/shared/messages.ts` fetch/result skeleton for browsing; don't expose
-`toResponseView`, raw `ProxyResponse` or Go errors to the frame or UI (F-4).
-Keep the public legacy `dialWebSocket` separate too.
-
-### Go ↔ portal: one HTTP exchange
-
-Add these methods on the started client. All fields required, no defaults
-inside Go. The portal generates monotonically increasing positive safe integer
-IDs across both transports, never reuses them in a client lifetime and stops
-before exhaustion. They are unrelated to renderer IDs.
+On the started client all fields are required. Portal IDs are increasing
+positive safe integers across HTTP and WS, independent of renderer IDs.
+Never reuse or wrap.
 
 ```ts
 type Fields = [name: string, value: string][]
@@ -90,9 +75,8 @@ interface PortalHTTP {
 
 ### Budgets
 
-Both ends enforce limits before allocation where possible, including on Go
-entry and during network parsing. Sizes are bytes (UTF-8 for strings), KiB
-and MiB binary. Reject nonintegers, overflow and out-of-range values.
+Both ends enforce byte caps (UTF-8) before allocation where possible.
+Reject nonintegers, overflow and out-of-range values.
 
 | Resource | Inclusive maximum / deadline |
 | --- | --- |
@@ -104,11 +88,9 @@ and MiB binary. Reject nonintegers, overflow and out-of-range values.
 | HTTP headers / no progress | 15000 ms to headers, 30000 ms idle after headers, reset only by delivered bytes; earlier deadline wins |
 | SSE | ordinary GET with `accept: text/event-stream`, 300000 ms total, same idle and byte limits |
 
-Use independent Go and portal watchdogs. A JS timeout must call abort, not just
-race a promise. Over-capacity opens reject `busy`; size violations `too_large`.
-SSE requires 200 and `text/event-stream` UTF-8. Stream bytes immediately,
-decode incrementally across split code points/lines, cap an event at 64 KiB,
-no automatic reconnect. SSE is neither a WS message nor a chunk per event.
+Go and portal watchdogs independently abort. Capacity errors: `busy`; size:
+`too_large`. SSE requires 200 UTF-8 `text/event-stream`. Decode incrementally
+across chunks, 64 KiB/event, no automatic reconnect.
 
 ## Authority before I/O (TM-13, TM-15, F-5)
 
@@ -130,7 +112,8 @@ no automatic reconnect. SSE is neither a WS message nor a chunk per event.
   canonical scheme/host/port, disallow noncanonical numeric aliases at Go
   entry, parse IPs and unmap IPv4-mapped IPv6 before checking. Deny localhost
   and subdomains, loopback, unspecified, link-local, multicast, broadcast,
-  local client/service addresses and configured control-plane/IdP endpoints.
+   local client/service addresses, configured control-plane/IdP endpoints and
+   metadata destinations (including 169.254.169.254, 100.100.100.200 and fd00:ec2::254).
   Reject URL parser disagreement. Test shortened, integer and hex IPv4 too.
   Go must check the actual netstack destination at dial, including DNS answers,
   and dial that checked address without a second lookup, preserving original
@@ -140,8 +123,6 @@ no automatic reconnect. SSE is neither a WS message nor a chunk per event.
 * v2 **denies cross-origin before DNS**, even credentialless, for fetch/XHR,
   SSE, assets, forms, redirects and WS. No CORS emulation, opaque response,
   `no-cors` escape or inferred trust from sibling domains, shared IPs or ACAO.
-  This stricter TM-13 subset sends no credentials and returns no cross-origin
-  data. A later CORS mode would require separate preflight and response checks.
 
 ### Headers, cookies and redirects (TM-14, TM-16–17, F-4)
 
@@ -203,7 +184,11 @@ No WAR exposure, extension messaging or storage. Verify the bundled bootstrap
 loads under opaque-origin CSP in Edge: the current module script may require
 CORS. Prefer a single packaged classic bundle; if blocked, stop rather than
 adding remote sources, unsafe-eval, inline exceptions or extension privileges.
-Manifest sandboxing alone proves neither store compliance nor network isolation:
+[Edge MV3](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/migrate-your-extension-from-manifest-v2-to-v3#remotely-hosted-code)
+requires packaged code and discusses sandboxed evaluation. A separate
+[sandbox CSP](https://developer.chrome.com/docs/extensions/reference/manifest/sandbox)
+could technically permit inline scripts. That proves neither store approval
+for remote apps nor network isolation:
 JS can attempt self-navigation; CSP `connect-src` and patched APIs cannot
 prevent it. No site JS, event attributes, dynamic imports, WASM, eval, remote
 CSS or code-like configuration, including code reconstructed from tunnel
@@ -229,8 +214,10 @@ names (64 bytes each), text inputs only. Build DOM with `createElement` and
 Image keys allow only validated same-origin PNG/JPEG, checked MIME, signature
 and dimensions (4 megapixels maximum) before decode. Create image blob URLs
 only in renderer and revoke on replacement/teardown. No `srcdoc`, blob or
-data documents. Deny downloads until a reviewed save-only path exists;
-never navigate to an extension-origin blob.
+data documents. Deny downloads until a reviewed save-only path exists:
+navigation attachment only, explicit portal confirmation, bounded octet-stream
+blob and generated safe filename on a portal `download` anchor. Revoke after
+use or teardown. Never navigate to the blob or give its URL to the renderer.
 
 Links (including `_blank`) and form actions are intents. Require confirmation
 in trusted portal UI showing destination and method before dispatch; no
@@ -242,7 +229,7 @@ POST. On accepted navigation revoke old generation **before** starting the
 new request; no result goes back to the initiating document. On failure show
 a fixed portal error, no raw preview.
 
-## Document channel (TM-1–6, F-6)
+## Document channel (TM-1, TM-2, TM-3, TM-4, TM-5, TM-6, F-6)
 
 1. Create a fresh iframe and generation per document. Install listeners before
    insertion. Put 32 random bytes (`crypto.getRandomValues`, 64 lowercase hex)
@@ -264,12 +251,14 @@ a fixed portal error, no raw preview.
    clears mappings and destroys the frame. Rebuild only with a fresh packaged
    frame and nonce. Never reply to a potentially navigated WindowProxy.
 
-### Port vocabulary
+Static views may request only portal-keyed images, confirmed navigation or
+form submission, and flow control for those operations. Reject renderer-selected
+fetches and WebSockets before dialing. The fetch, XHR, SSE and WebSocket
+contracts below are reserved for separately reviewed packaged functionality.
 
-Each row denotes an exact object `{v:2,type:<literal>,...listed fields}`.
-No optional or extra keys. Parse into fresh records both ways, own data fields
-only, dense bounded arrays, no coercion, nested arbitrary objects or shared
-memory. Transfer only exact byte buffers with `postMessage(msg,[bytes.buffer])`.
+Parse `{v:2,type:<literal>,...listed fields}` into fresh records both ways.
+Exact own fields, dense bounded arrays, no coercion or shared memory.
+Transfer exact byte buffers with `postMessage(msg,[bytes.buffer])`.
 Drop and count malformed, stale, unknown, duplicate or out-of-state messages
 without action; close on three violations or over 256 messages/s per direction
 per document (pace legitimate senders). Structured clone occurs before parsing;
@@ -288,28 +277,20 @@ these limits cannot make hostile JS safe to execute.
 | frame → portal | `abort` | `id` |
 | portal → frame | `error` | `id, code` (Failure code only) |
 
-Opening IDs increase strictly from 1 through uint32 max per port, shared
-across fetch/image/WS. Map `(generation,id)` to private Go ID, never look up
-by renderer ID alone. After `head` or `view`, `pull` grants exactly one
-`chunk` or `end` with the requested next sequence, starting at zero. No
-prefetch or unbounded port queue. The portal consumes navigation bodies
-itself under the document cap; ID 0 streams only the resulting safe view.
-Validate complete view size/schema before
-display. `end` or `error` terminal exactly once on a live channel; abort
-cancels pending work and returns `error:aborted` if still live. Ignore late
-results. Fetch streams pull on consumer demand, cancellation maps to abort;
-async XHR buffers within cap. Unsupported modes, sync XHR or missing transport
-fail locally, never fall back to browser APIs.
+IDs increase from 1 to uint32 max per port across fetch/image/WS. Map
+`(generation,id)` to private Go ID. After `head` or `view`, each demand-driven
+`pull` grants one `chunk` or `end`, sequential from zero, one outstanding.
+ID 0 carries only the portal's validated view; validate again before display.
+`end` or `error` is terminal. Cancellation sends `abort`, stops I/O and returns
+`error:aborted` if live. Ignore late results. Async XHR buffers `fetch` within
+cap; EventSource uses SSE fetch. Deny sync XHR, reconnect and unsupported
+modes locally. Never fall back to browser APIs.
 
 ## WebSocket (T2.6)
 
-`client/wasm/cmd/main.go` currently exposes
-`dialWebSocket(url, protocols?, timeoutMs?)`. The wrapper in
-`internal/websocket/websocket.go` starts reading before handlers attach,
-returns boolean `send`, exposes `close()` and `onmessage/onerror/onclose`,
-and lacks bounded reads, virtual Origin, negotiated protocol and dial abort.
-Do not wire it directly. Reuse its netstack dial and buffered handshake bytes
-behind this additive contract; until supported reject WS as `unsupported`.
+Keep `dialWebSocket(url, protocols?, timeoutMs?)` compatible. It reads before
+handlers attach and lacks bounds, Origin, protocol reporting and abort. Reuse
+its dial and buffered handshake bytes behind this new API or reject `unsupported`.
 
 ```ts
 interface PortalWS {
@@ -334,16 +315,11 @@ Cap frame and reassembled message **before allocation** at 1 MiB, 64 MiB
 per direction per socket. Validate text UTF-8, handle ping/pong and close in
 Go; bound buffering to one complete pending message, close on overflow.
 
-| Direction | type | Fields |
-| --- | --- | --- |
-| frame → portal | `ws-open` | `id, url, protocols` |
-| portal → frame | `ws-opened` | `id, protocol` |
-| frame → portal | `ws-pull` | `id, seq` |
-| portal → frame | `ws-message` | `id, seq, data` |
-| frame → portal | `ws-send` | `id, seq, data` |
-| portal → frame | `ws-sent` | `id, seq` |
-| frame → portal | `ws-close` | `id, code, reason` |
-| portal → frame | `ws-closed` | `id, code, reason, clean` |
+Same envelope, every message includes `id`. Additional fields:
+* Frame → portal: `ws-open(url,protocols)`, `ws-pull(seq)`,
+  `ws-send(seq,data)`, `ws-close(code,reason)`.
+* Portal → frame: `ws-opened(protocol)`, `ws-message(seq,data)`,
+  `ws-sent(seq)`, `ws-closed(code,reason,clean)`.
 
 After open, independent zero-based sequences, one outstanding pull and one
 unacknowledged send. Ack after successful write only. `data` is string or
@@ -358,56 +334,22 @@ reason, never writes 1006 on wire. Force-close on deadline or generation loss.
 
 ## Examples and release checks
 
-```ts
-// Privileged single hop; pass the head through portal policy before consuming.
-const h = await client.openRequest({
-  id: 41, method: 'POST', url: 'https://app.test/echo', timeoutMs: 30000,
-  headers: [['origin','https://app.test'], ['content-type','application/octet-stream']],
-  body: new Uint8Array([0, 255])
-})
-try {
-  // h = {status:200, headers:[['set-cookie','a=1; Secure; HttpOnly'],
-  //                          ['set-cookie','b=2; Secure']]}
-  acceptHead(h)
-  for (;;) {
-    const part = await client.readRequest(41)
-    if (part.done) break
-    await consume(part.bytes)
-  }
-} finally { client.abortRequest(41) }
-```
+* Page: `https://app.test/` → openRequest with id 41 → 200 → readRequest(41)
+  to EOF → validate view → hello + load → ready/ack → view → pull(0,0), chunk, pull(0,1), end.
+* Form: navigate(key=7, fields=[["name","A B"]]) → confirm → POST `/save`
+  with `name=A+B` → 303, store Secure HttpOnly cookie → GET `/home` in new job.
+* Packaged adapter only: id 1 GET `/me`, same-origin → add matching cookie → filtered head
+  (no Set-Cookie) → pull(1,0) → chunk `[0,255]` → pull(1,1) → end.
+* XHR: fetch id 2 GET `https://other.test/` → error `blocked`, zero dials.
+* Packaged adapter only: ws-open id 3 `wss://app.test/echo` → ws-opened → ws-pull seq 0 →
+  ws-send seq 0 `"hi"` → ws-sent and ws-message `"hi"` → ws-close 1000 → ws-closed.
 
-```text
-frame  → {v:2,type:"fetch",id:1,url:"/echo",method:"GET",headers:[],body:null,credentials:"same-origin"}
-portal → {v:2,type:"head",id:1,status:200,headers:[]}
-frame  → {v:2,type:"pull",id:1,seq:0}
-portal → {v:2,type:"chunk",id:1,seq:0,bytes:Uint8Array([0,255])}
-frame  → {v:2,type:"pull",id:1,seq:1}
-portal → {v:2,type:"end",id:1,seq:1}
-frame  → {v:2,type:"ws-open",id:2,url:"wss://app.test/echo",protocols:[]}
-portal → {v:2,type:"ws-opened",id:2,protocol:""}
-```
+Before enabling, verify binary digests, SSE before EOF, exact limits, abort
+races, DNS pinning, redirect and cookie isolation, WS framing and cleanup.
+In Edge test opaque bootstrap, nonce replay, second load, malformed messages,
+zero direct egress and no secrets in errors. Clone allocation remains a DoS risk.
 
-Required evidence before enabling the corresponding paths:
-
-* **T2.2:** real JS/WASM netstack fixture round-trips invalid UTF-8 and >1 MiB
-  binary by digest, repeated headers survive, first SSE event precedes EOF.
-  Stall credit, race abort with dial/read/stop, test exact caps and cap+1,
-  premature EOF, timeout and duplicate IDs. Observe bounded memory, closed
-  connections and zero live operations after teardown.
-* **T2.3–5:** count actual fixture dials and browser requests. Reject blocked
-  literals, DNS rebinding, foreign ports, sibling origins, mixed schemes and
-  hostile redirects before contact. Verify 303 vs 307 bytes, cookie ordering,
-  Secure, HttpOnly, SameSite, path, expiry, omit, origin switch and logout.
-  Inspect every port message for leaked headers. Verify unsupported policies,
-  markup, CSS and MIME cause no render, execution, notification or direct load.
-* **T2.4/T2.9:** load release build in Edge, confirm opaque origin, packaged
-  bootstrap, no extension API/storage or native network. Spoof sibling null
-  origins, replay nonce, race second load with response, reuse IDs across
-  generations, fuzz types, extras, transfers and oversized messages. Assert
-  no stale delivery, privileged action or new dial. Inspect built CSP and
-  permissions. Check logs/UI with sentinel secrets.
-* **T2.6:** test immediate server greeting, negotiated protocol, Origin and
-  cookie capture, fragmented binary/text echo, invalid UTF-8, slow reader,
-  blocked writer, oversize, close codes, rejected upgrade and tab close.
-  Record unsupported features as blockers, not passing fixture results.
+**User decisions:** Does a static same-origin form flow suffice, or does the
+target require active JS, CSS, cross-site SSO, uploads beyond cap or downloads?
+Confirm distribution channel before revisiting active apps. Missing guarded
+dialing, unsupported policies or failed isolation tests block affected paths.
