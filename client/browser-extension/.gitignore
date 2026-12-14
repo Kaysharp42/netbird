@@ -1,0 +1,4 @@
+public/wasm/
+node_modules/
+dist/
+dev.config.json
