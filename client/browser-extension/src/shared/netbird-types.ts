@@ -11,10 +11,12 @@ export interface NetBirdClientOptions {
   /** Empty or missing makes Go fall back to its built-in default server, so callers must always set it. */
   managementURL?: string
   deviceName?: string
-  /** Exactly one of jwtToken, setupKey, privateKey must be set (embed.go validateCredentials). */
+  /** At most one of jwtToken and setupKey; privateKey and identity are exclusive with each other and with a config path (embed.go validateCredentials). */
   jwtToken?: string
   setupKey?: string
   privateKey?: string
+  /** Persisted peer keys. May be combined with jwtToken or setupKey, or used alone for an already registered peer (sso_js.go parseIdentity). */
+  identity?: NetBirdIdentity
   /** logrus level name. Go defaults to "warn". */
   logLevel?: string
   /** Must be a boolean: any other type rejects (main.go:116-126). */
@@ -69,7 +71,7 @@ export interface NetBirdStatus {
   profileName: string
   sshServer: { enabled: boolean; sessions: unknown[] | null }
   vncServer: { enabled: boolean; sessions: unknown[] | null }
-  /** RFC 3339 UTC. Absent in the WASM client, which never passes a session deadline. */
+  /** RFC 3339 UTC SSO session deadline (main.go:609 passes client.SessionDeadline()). Absent when none is known. */
   sessionExpiresAt?: string
 }
 
@@ -128,19 +130,72 @@ export interface SystemEvent {
   metadata: Record<string, string> | null
 }
 
-/**
- * Exports that docs/identity-design.md section 3 plans but that main.go does
- * NOT define today. The `never` members make any use a type error; remove one
- * only when the Go export lands (T1.2 to T1.4).
- */
-export interface NetBirdPlannedAbsent {
-  readonly identity?: never
-  readonly getSSOFlow?: never
-  readonly extendAuthSession?: never
+/** Versioned peer key material (sso_js.go parseIdentity, identityToJS). Bearer credential: never log or display. */
+export interface NetBirdIdentity {
+  version: 1
+  /** Base64 WireGuard private key. */
+  wireguardKey: string
+  /** Base64 32-byte Ed25519 seed. */
+  authKey: string
+  /** PEM-encoded SSH private key. */
+  sshKey: string
 }
 
-/** What createClientObject returns (main.go:859-884). Each method returns a Promise unless noted. */
-export interface NetBirdClientHandle extends NetBirdPlannedAbsent {
+export type SSOFlowKind = 'pkce' | 'device'
+
+/** Codes of netbird.SSOFlowErrorCode (client/embed/ssoflow.go:48-61). */
+export type SSOErrorCode =
+  | 'client_secret'
+  | 'not_configured'
+  | 'invalid_config'
+  | 'unreachable'
+  | 'management_error'
+  | 'invalid_argument'
+
+/** JSON of embed.SSOFlow (ssoflow.go:30-43). Fields that do not apply to the kind are empty strings. Never carries a client secret. */
+export interface SSOFlow {
+  kind: SSOFlowKind
+  clientID: string
+  audience: string
+  scope: string
+  authorizationEndpoint: string
+  deviceAuthEndpoint: string
+  tokenEndpoint: string
+  redirectURLs: string[]
+  useIDToken: boolean
+  disablePromptLogin: boolean
+  /** 0 prompt=login, 1 max_age=0, 2 none (common.LoginFlag). */
+  loginFlag: number
+}
+
+/** Argument of getSSOFlow (sso_js.go parseSSOFlowRequest). Go also accepts `preferDevice` as an alias of forceDevice. */
+export interface GetSSOFlowOptions {
+  managementURL: string
+  identity?: NetBirdIdentity
+  forceDevice?: boolean
+  sessionExtend?: boolean
+}
+
+/** Rejection value of getSSOFlow (sso_js.go:86-91, 140-146). */
+export interface SSOFlowRejection {
+  code: SSOErrorCode
+  message: string
+}
+
+/** Rejection value of extendAuthSession: `code` is a gRPC status code name such as "InvalidArgument" (sso_js.go:196, 204). */
+export interface ExtendAuthSessionRejection {
+  code: string
+  message: string
+}
+
+/** What createClientObject returns (main.go:859-890). Each method returns a Promise unless noted. */
+export interface NetBirdClientHandle {
+  /** The keys the client logs in with; null only if the client has no config (sso_js.go:72-83). Synchronous. */
+  identity(): NetBirdIdentity | null
+  /** SSO session deadline, RFC 3339 UTC, or null when unknown; a past value means expired. Synchronous. */
+  sessionDeadline(): string | null
+  /** Resolves with the new deadline (null when the peer is not eligible); rejects ExtendAuthSessionRejection. Go times out after 30 s. */
+  extendAuthSession(jwt: string): Promise<{ deadline: string | null }>
   /** Go times out after 30 s (main.go:32). Rejects with ErrClientAlreadyStarted text if started twice. */
   start(): Promise<true>
   /** Go times out after 10 s (main.go:33). Rejects "client not started" if start never succeeded. */
@@ -184,8 +239,12 @@ export interface GoRuntime {
 
 export type GoConstructor = new () => GoRuntime
 
-/** Globals the WASM module and wasm_exec.js define. NetBirdClient is set synchronously by main() (main.go:45). */
+/** Globals the WASM module and wasm_exec.js define. All Go exports are set synchronously by main() (main.go:45-48). */
 export interface NetBirdGlobals {
   Go?: GoConstructor
   NetBirdClient?: NetBirdClientConstructor
+  /** Generates a fresh peer identity (sso_js.go:58-70). */
+  netbirdGenerateIdentity?: () => Promise<NetBirdIdentity>
+  /** Fetches the SSO provider config from management; rejects SSOFlowRejection (30 s Go timeout). */
+  getSSOFlow?: (options: GetSSOFlowOptions) => Promise<SSOFlow>
 }
