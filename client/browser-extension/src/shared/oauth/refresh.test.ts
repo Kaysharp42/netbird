@@ -6,10 +6,14 @@ const flow = { tokenEndpoint: 'https://idp.example/token', clientID: 'client', u
 const jwt = (aud: string) => `a.${btoa(JSON.stringify({ aud, sub: 'owner' }))}.b`
 const signal = new AbortController().signal
 
-test('only an explicit OAuth rejection on 400 or 401 invalidates the grant', async () => {
+test('only a definitive grant rejection on 400 or 401 invalidates the grant', async () => {
   for (const [status, error, code] of [
     [400, 'invalid_grant', 'idp_error'],
-    [401, 'invalid_client', 'idp_error'],
+    [401, 'invalid_grant', 'idp_error'],
+    [400, 'temporarily_unavailable', 'token_exchange_failed'],
+    [401, 'server_error', 'token_exchange_failed'],
+    [401, 'invalid_client', 'token_exchange_failed'],
+    [400, 'unknown_provider_error', 'token_exchange_failed'],
     [400, undefined, 'token_exchange_failed'],
     [503, 'invalid_grant', 'token_exchange_failed'],
   ] as const) {

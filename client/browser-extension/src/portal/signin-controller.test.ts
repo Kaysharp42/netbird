@@ -177,13 +177,15 @@ test('invalid_grant clears refresh, prompts and runs interactive extension witho
   assert.equal(h.controller.session?.minutes, undefined)
 })
 
-for (const failure of ['network', 'timeout', 'server', 'flow', 'permission', 'missing subject']) {
+const oauthFailures = ['temporarily_unavailable', 'server_error', 'unknown_provider_error']
+for (const failure of ['network', 'timeout', 'server', 'flow', 'permission', 'missing subject', ...oauthFailures]) {
   test(`refresh failure (${failure}) keeps grant and device and prompts once`, async (t) => {
     const h = await connected(t)
     if (failure === 'flow') h.getSSOFlow = async () => { throw { code: 'unreachable' } }
     if (failure === 'permission') h.contains = async () => false
     const send = t.mock.method(globalThis, 'fetch', async () => {
       if (failure === 'server') return Response.json({ error: 'invalid_grant' }, { status: 503 })
+      if (oauthFailures.includes(failure)) return Response.json({ error: failure }, { status: failure === 'server_error' ? 401 : 400 })
       if (failure === 'missing subject') return Response.json({ access_token: `a.${btoa('{"aud":"aud"}')}.b` })
       throw failure === 'timeout' ? new DOMException('timeout', 'TimeoutError') : new TypeError('offline')
     })
@@ -201,7 +203,7 @@ for (const failure of ['network', 'timeout', 'server', 'flow', 'permission', 'mi
   })
 }
 
-async function raceInteractiveWithRetry(t: TestContext, success: boolean) {
+async function raceInteractiveWithRetry(t: TestContext, success: boolean, remaining = 50) {
   const h = await connected(t)
   const retry = deferred<Response>()
   let attempts = 0
@@ -216,19 +218,20 @@ async function raceInteractiveWithRetry(t: TestContext, success: boolean) {
   await flush()
   assert.equal(attempts, 2)
   const extended: string[] = []
-  h.extend = async (jwt) => (extended.push(jwt), { deadline: at(60) })
+  h.extend = async (jwt) => (extended.push(jwt), { deadline: at(10 + remaining) })
   login.resolve(auth)
   await flush()
   assert.deepEqual(extended, [])
   retry.resolve(success ? response() : new Response(null, { status: 503 }))
   await interactive
   assert.deepEqual(extended, [success ? token() : JWT])
-  assert.equal(h.controller.session?.minutes, undefined)
+  assert.equal(h.controller.session?.minutes, remaining <= 10 ? remaining : undefined)
   assert.equal(h.state().kind, 'connected')
 }
 
 test('interactive completion waits for a silent retry and extends when the retry fails', (t) => raceInteractiveWithRetry(t, false))
 test('interactive completion does not duplicate a successful silent extension', (t) => raceInteractiveWithRetry(t, true))
+test('a successful silent extension with six minutes left does not trigger a second extension', (t) => raceInteractiveWithRetry(t, true, 6))
 
 test('dev HTTP token endpoint works for silent refresh as well as sign-in', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })

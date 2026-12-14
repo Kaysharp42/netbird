@@ -26,7 +26,7 @@ interface Active {
   grant?: Grant
   attempted: boolean
   busy: boolean
-  silent?: Promise<void>
+  silent?: Promise<'extended' | void>
 }
 
 export class SessionManager {
@@ -104,8 +104,8 @@ export class SessionManager {
   async extend(flow: SSOFlow, result: AuthResult): Promise<void> {
     const active = this.active
     if (!active) return
-    if (active.silent) await active.silent
-    if (!this.live(active) || active.busy || this.minutes === undefined) return
+    if (active.silent && (await active.silent) === 'extended') return
+    if (!this.live(active) || active.busy || active.deadline === null || active.deadline - Date.now() > LEAD) return
     await this.renew(active, { flow, result })
   }
 
@@ -116,9 +116,10 @@ export class SessionManager {
     return false
   }
 
-  private async renew(active: Active, request: { flow: SSOFlow; result: AuthResult } | { grant: Grant }): Promise<void> {
+  private async renew(active: Active, request: { flow: SSOFlow; result: AuthResult } | { grant: Grant }): Promise<'extended' | void> {
     active.busy = active.attempted = true
     const { owner } = active
+    let outcome: 'extended' | undefined
     try {
       const flow = 'flow' in request ? request.flow : await this.deps.flow(request.grant.device)
       if (!this.live(active)) return
@@ -140,6 +141,8 @@ export class SessionManager {
       if (!this.live(active)) return
       const { deadline } = await this.deps.client.extendAuthSession(result.jwt)
       if (!this.live(active)) return
+      // Management already accepted this extension, even if persisting its deadline fails.
+      outcome = 'extended'
       active.deadline = parseDeadline(deadline)
       // A server issuing very short sessions must not cause a tight refresh loop.
       active.attempted = active.deadline !== null && active.deadline - Date.now() <= LEAD
@@ -163,6 +166,7 @@ export class SessionManager {
       active.busy = false
       this.schedule(active)
     }
+    return outcome
   }
 }
 

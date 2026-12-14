@@ -26,7 +26,7 @@ export async function refreshToken(flow: RefreshFlow, token: string, signal: Abo
     throw new OAuthError('token_exchange_failed', 'could not refresh the session')
   }
   if (!response.ok || 'error' in tokens) {
-    const rejected = (response.status === 400 || response.status === 401) && typeof tokens.error === 'string' && tokens.error.trim() !== ''
+    const rejected = (response.status === 400 || response.status === 401) && tokens.error === 'invalid_grant'
     throw new OAuthError(rejected ? 'idp_error' : 'token_exchange_failed', 'could not refresh the session')
   }
   const jwt = selectToken(tokens, flow)
