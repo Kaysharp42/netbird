@@ -2,14 +2,21 @@ package embed
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/netbirdio/netbird/client/ssh"
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/controller"
 	"github.com/netbirdio/netbird/management/internals/controllers/network_map/update_channel"
 	"github.com/netbirdio/netbird/management/internals/controllers/peerliveness/peerlivenesstest"
@@ -31,6 +38,8 @@ import (
 	"github.com/netbirdio/netbird/management/server/telemetry"
 	"github.com/netbirdio/netbird/management/server/types"
 	mgmtProto "github.com/netbirdio/netbird/shared/management/proto"
+	sigProto "github.com/netbirdio/netbird/shared/signal/proto"
+	sig "github.com/netbirdio/netbird/signal/server"
 	"github.com/netbirdio/netbird/util"
 )
 
@@ -42,8 +51,7 @@ const testSetupKey = "A2C8E62B-38F5-4553-B31E-DD66C696CEBB"
 // holding the engine mutex. When the Start context expires, the rollback path
 // calls ConnectClient.Stop, which must not block forever acquiring that mutex.
 func TestClientStartTimeoutRollback(t *testing.T) {
-	signalAddr := startBlackholeSignal(t)
-	mgmAddr := startManagement(t, signalAddr)
+	mgmAddr, _ := startManagement(t, startSignal(t, false))
 
 	wgPort := 0
 	client, err := New(Options{
@@ -70,16 +78,101 @@ func TestClientStartTimeoutRollback(t *testing.T) {
 	}
 }
 
-// startBlackholeSignal starts a gRPC server without the SignalExchange service
-// registered. Connections succeed, but the signal stream can never be
-// established, which keeps Engine.Start parked in WaitStreamConnected.
-func startBlackholeSignal(t *testing.T) string {
+func TestIdentityReusedAcrossStarts(t *testing.T) {
+	addr, db := startManagement(t, startSignal(t, true))
+	before := peerCount(t, db)
+	id, err := GenerateIdentity()
+	require.NoError(t, err)
+	pub, err := id.PublicKey()
+	require.NoError(t, err)
+	sshPub, err := ssh.GeneratePublicKey([]byte(id.SSHKey))
+	require.NoError(t, err)
+	seed, err := base64.StdEncoding.DecodeString(id.AuthKey)
+	require.NoError(t, err)
+	authPub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+
+	for _, setup := range []string{testSetupKey, ""} {
+		runPeer(t, addr, Options{SetupKey: setup, Identity: &id})
+		p, err := db.GetPeerByPeerPubKey(t.Context(), store.LockingStrengthShare, pub)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, peerCount(t, db), "only enrollment should create a peer")
+		assert.Equal(t, string(sshPub), p.SSHKey, "stored SSH key must match the imported key")
+		assert.Equal(t, base64.StdEncoding.EncodeToString(authPub), p.AuthPubKey, "stored auth key must match the imported seed")
+	}
+}
+
+func TestFreshPeerWithoutIdentity(t *testing.T) {
+	addr, db := startManagement(t, startSignal(t, true))
+	before := peerCount(t, db)
+	var previous string
+	for range 2 {
+		id := runPeer(t, addr, Options{SetupKey: testSetupKey})
+		pub, err := id.PublicKey()
+		require.NoError(t, err)
+		_, err = db.GetPeerByPeerPubKey(t.Context(), store.LockingStrengthShare, pub)
+		require.NoError(t, err)
+		assert.NotEqual(t, previous, pub, "in-memory clients should enroll distinct keys")
+		previous = pub
+	}
+	assert.Equal(t, before+2, peerCount(t, db), "both fresh peers should be stored")
+}
+
+func TestIdentityOnlyUnregisteredFails(t *testing.T) {
+	addr, db := startManagement(t, startSignal(t, true))
+	before := peerCount(t, db)
+	id, err := GenerateIdentity()
+	require.NoError(t, err)
+	client, err := New(Options{Identity: &id, ManagementURL: "http://" + addr})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	err = client.Start(ctx)
+	if err == nil {
+		require.NoError(t, client.Stop(ctx))
+	}
+	assert.Equal(t, codes.InvalidArgument, status.Code(err), "enrollment requires credentials")
+	assert.Equal(t, before, peerCount(t, db), "failed login must not enroll a peer")
+}
+
+func peerCount(t *testing.T, db store.Store) int {
+	t.Helper()
+	const accountID = "bf1c8084-ba50-4ce7-9439-34653001fc3b"
+	rows, err := db.GetAccountPeers(t.Context(), store.LockingStrengthShare, accountID, "", "", "")
+	require.NoError(t, err)
+	return len(rows)
+}
+
+func runPeer(t *testing.T, addr string, opts Options) Identity {
+	t.Helper()
+	opts.ManagementURL = "http://" + addr
+	opts.WireguardPort = new(int)
+	opts.DeviceName = "embed-identity-test"
+	client, err := New(opts)
+	require.NoError(t, err)
+	id, err := client.Identity()
+	require.NoError(t, err)
+	if opts.Identity != nil {
+		assert.True(t, id == *opts.Identity, "export must preserve all three keys")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, client.Start(ctx))
+	require.NoError(t, client.Stop(ctx))
+	return id
+}
+
+func startSignal(t *testing.T, register bool) string {
 	t.Helper()
 
 	lis, err := net.Listen("tcp", "localhost:0")
 	require.NoError(t, err)
 
 	s := grpc.NewServer()
+	if register {
+		srv, err := sig.NewServer(t.Context(), otel.Meter(""))
+		require.NoError(t, err)
+		sigProto.RegisterSignalExchangeServer(s, srv)
+	}
 	go func() {
 		if err := s.Serve(lis); err != nil {
 			t.Error(err)
@@ -90,7 +183,7 @@ func startBlackholeSignal(t *testing.T) string {
 	return lis.Addr().String()
 }
 
-func startManagement(t *testing.T, signalAddr string) string {
+func startManagement(t *testing.T, signalAddr string) (string, store.Store) {
 	t.Helper()
 
 	cfg := &config.Config{
@@ -186,5 +279,5 @@ func startManagement(t *testing.T, signalAddr string) string {
 	}()
 	t.Cleanup(s.Stop)
 
-	return lis.Addr().String()
+	return lis.Addr().String(), testStore
 }

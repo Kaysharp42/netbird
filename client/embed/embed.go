@@ -68,6 +68,9 @@ type Options struct {
 	JWTToken string
 	// PrivateKey is used for direct private key authentication
 	PrivateKey string
+	// Identity supplies all three peer keys. Use it alone for an enrolled peer
+	// or with SetupKey or JWTToken. It excludes PrivateKey and ConfigPath.
+	Identity *Identity
 	// ManagementURL overrides the default management server URL
 	ManagementURL string
 	// PreSharedKey is the pre-shared key for the tunnel interface
@@ -142,7 +145,6 @@ type Performance struct {
 	MaxBatchSize *uint32
 }
 
-// validateCredentials checks that exactly one credential type is provided
 func (opts *Options) validateCredentials() error {
 	credentialsProvided := 0
 	if opts.SetupKey != "" {
@@ -155,11 +157,19 @@ func (opts *Options) validateCredentials() error {
 		credentialsProvided++
 	}
 
-	if credentialsProvided == 0 {
+	if credentialsProvided == 0 && opts.Identity == nil {
 		return fmt.Errorf("one of SetupKey, JWTToken, or PrivateKey must be provided")
 	}
 	if credentialsProvided > 1 {
 		return fmt.Errorf("only one of SetupKey, JWTToken, or PrivateKey can be specified")
+	}
+	if opts.Identity != nil {
+		if opts.PrivateKey != "" || opts.ConfigPath != "" {
+			return errors.New("Identity cannot be combined with PrivateKey or ConfigPath")
+		}
+		if err := opts.Identity.Validate(); err != nil {
+			return fmt.Errorf("invalid identity: %w", err)
+		}
 	}
 
 	return nil
@@ -240,6 +250,17 @@ func New(opts Options) (*Client, error) {
 	// MDM policy explicitly so a forced ManagementURL / PSK / other
 	// managed key takes effect on this embedded engine instance.
 	config.ApplyMDMPolicy(mdm.NewLoader(nil).Load())
+
+	if id := opts.Identity; id != nil {
+		config.PrivateKey, config.AuthKey, config.SSHKey = id.WireGuardKey, id.AuthKey, id.SSHKey
+		generated, err := config.EnsureIdentity()
+		if err != nil {
+			return nil, fmt.Errorf("apply identity: %w", err)
+		}
+		if generated {
+			return nil, errors.New("supplied identity required replacement keys")
+		}
+	}
 
 	if opts.PrivateKey != "" && opts.PrivateKey != config.PrivateKey {
 		config.PrivateKey = opts.PrivateKey
