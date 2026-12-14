@@ -346,6 +346,339 @@ are available on this machine.
   changes as small independent PRs and the extension in the fork or a new
   component after agreement.
 
+## Subagent model policy
+
+Every task is owned by one of four model tiers. References are the exact
+provider/model IDs used when spawning a subagent, with variant where specified:
+
+| Tier | Model reference | Used for |
+| --- | --- | --- |
+| Simple code | `opencode-go/deepseek-v4.1-flash` (DeepSeek V4.1 Flash 1214, default variant) | Boilerplate, mechanical edits, fixtures, docs, tests with settled expectations |
+| Thinking and review | `anthropic/claude-opus-5-5#medium` (Claude Opus 5.5, medium) | Design decisions, threat models, plan changes, code and diff review, acceptance gates |
+| Complex code | `anthropic/claude-sonnet-5-5#high` (Claude Sonnet 5.5, high) | Multi-file features, OAuth modules, rewriting engine, build and permission wiring |
+| Very complex code | `openai/gpt-6.3-astra#medium` (GPT-6.3 Astra, medium) | Credential and identity core, Go/WASM streaming transport, sandboxed renderer messaging, stateful auth lifecycle |
+
+Delegation rules:
+
+- A subagent is spawned with the `model` of its task's owner. The prompt carries
+  the task ID, scope, file boundaries, acceptance criteria, and relevant
+  constraints from this document.
+- Opus 5.5 medium reviews the design or diff before the milestone gate for
+  every task touching credentials, tokens, permissions, sandbox messaging, or
+  Go auth code, even when it is not the task owner.
+- Escalate instead of pushing through: if an assignee finds complexity beyond
+  its tier (DeepSeek hits a protocol subtlety, Sonnet hits state-machine or
+  concurrency complexity), it stops and hands off to the next tier with notes.
+  Security-sensitive work is never downgraded to save cost.
+- Review findings are fixed by the task owner at the owner's tier, then
+  confirmed by the reviewer.
+- The orchestrating session coordinates, dispatches tasks, and may do trivial
+  mechanical edits; substantive work goes through assigned subagent tasks.
+
+## Task breakdown
+
+Each task lists its owner model (short name and exact reference), what "done"
+means, and dependencies. Task IDs are grouped by milestone.
+
+### M0: Extension shell and WASM smoke test
+
+- **T0.1 WASM build recipe.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
+  - Work: determine Go version needed for `GOOS=js GOARCH=wasm`, locate
+    `wasm_exec.js`, build `client/wasm/cmd`, record binary size and any build
+    tags or flags.
+  - Done when: a repeatable script builds `netbird.wasm` and copies
+    `wasm_exec.js`, with the recipe documented.
+  - Deps: none.
+- **T0.2 Extension scaffold and bundler.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: MV3 `manifest.json` (portal, options, popup, service worker),
+    TypeScript + Vite/esbuild build that bundles the WASM output and
+    `wasm_exec.js`, CSP with `wasm-unsafe-eval`, dev and prod builds.
+  - Done when: `npm run build` produces a loadable unpacked extension and a
+    blank portal page opens in Edge without CSP errors.
+  - Deps: T0.1.
+- **T0.3 Management URL setup page.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: https-only URL validation and normalization, device name field,
+    `chrome.storage.local` persistence, explicit reset on URL change, and
+    `chrome.permissions.request()` for the management origin from the page
+    gesture.
+  - Done when: invalid URLs are rejected, a valid URL persists across restart,
+    and the permission prompt shows the expected origin.
+  - Deps: T0.2.
+- **T0.4 Portal WASM runtime and bridge skeleton.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: load `wasm_exec.js` and `netbird.wasm` in the portal tab, construct
+    `NetBirdClient` with stored options, typed promise/message bridge, clean
+    stop on tab close.
+  - Done when: the portal reports client creation and `status()` results and
+    the bridge handles errors instead of hanging.
+  - Deps: T0.2.
+- **T0.5 Connectivity smoke test.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: connect with a setup key or pasted JWT against a test management
+    server, show connection status, call `proxyRequest` for one URL and render
+    the response. Diagnose host permission, relay, and netstack DNS issues.
+  - Done when: a real internal HTTP response is displayed in the portal and
+    findings are recorded in the plan (especially DNS resolution and origin
+    permissions for relay).
+  - Deps: T0.3, T0.4.
+- **T0.6 Local fixture web app.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
+  - Work: small static site with placeholder hosts, HTML, CSS, image, form,
+    fetch call, binary asset, cookie endpoint, and WebSocket echo, runnable
+    locally or from a peer.
+  - Done when: fixture serves locally and is used by later tests without any
+    real hostnames.
+  - Deps: none (can run in parallel with T0.2 to T0.5).
+- **T0.7 Threat model and privilege boundary review.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: review the extension architecture before M2: extension page versus
+    sandboxed renderer, message validation, storage of keys and tokens,
+    permission minimization, no site code in privileged context.
+  - Done when: a written checklist of required controls and forbidden patterns
+    exists and M0 code is checked against it.
+  - Deps: T0.2, T0.4.
+- **T0.8 M0 gate review.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: review M0 diffs and smoke test evidence, confirm M0 acceptance, list
+    carry-over issues for M1.
+  - Done when: M0 signed off or blocking findings filed with owners.
+  - Deps: T0.5, T0.6, T0.7.
+
+### M1: SSO and stable peer identity
+
+- **T1.1 Identity and credential API design.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: design the split between auth credential (JWT or setup key) and
+    persisted peer identity (WireGuard key, SSH key) for `client/embed`,
+    including export/import shape and stable peer semantics; decide unchanged
+    upstream-compatible defaults.
+  - Done when: a short design note with function signatures and edge cases
+    (key rotation, mismatched management URL, invalid keys) is reviewed.
+  - Deps: none (can start alongside M0).
+- **T1.2 Embed identity export/import with JWT credentials.**
+  - Owner: gpt 6.3 astra medium (`openai/gpt-6.3-astra#medium`).
+  - Work: implement T1.1 in `client/embed`, keep existing behavior when no
+    identity is supplied, add unit tests that SSO login reuses one peer key
+    across two starts and a fresh peer when no identity exists.
+  - Done when: `go test` on touched packages passes and tests assert peer key
+    stability through real config state.
+  - Deps: T1.1.
+- **T1.3 WASM `getSSOFlow` export.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: add JS API that takes management URL and identity key, retrieves
+    `GetPKCEAuthorizationFlow` with `GetDeviceAuthorizationFlow` fallback,
+    returns JSON without any client secret, and maps not-configured/network
+    errors clearly. Add Go tests where feasible.
+  - Done when: extension can obtain provider config for both flows against a
+    test management server and a secret-bearing config is rejected.
+  - Deps: T1.1 (for identity input), T0.5.
+- **T1.4 WASM `extendAuthSession` and session deadline.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: expose `embed.Client` method over `ExtendAuthSession`, add JS call
+    taking fresh JWT, surface session expiry deadline through status or a
+    dedicated call.
+  - Done when: a refreshed JWT extends the peer session without dropping the
+    tunnel and a rejected JWT returns a structured error.
+  - Deps: T1.2.
+- **T1.5 Go auth changes review.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: review T1.2 to T1.4 for credential confusion, secret exposure, state
+    leaks, missing tests, and AGENTS.md conventions.
+  - Done when: findings fixed by owners and confirmed; Go tests, `go fmt`, and
+    lint pass on touched packages.
+  - Deps: T1.2, T1.3, T1.4.
+- **T1.6 PKCE flow module.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: state/verifier/challenge generation, authorize URL per provider
+    config (audience, scope, prompt policy, login hint), S256, `state`
+    verification, code exchange via fetch with `redirect_uri`
+    `chrome.identity.getRedirectURL()`, token selection per `useIDToken`,
+    audience validation, email decode for display, unit tests.
+  - Done when: mock-IdP tests pass and all error paths (state mismatch, IdP
+    error, token exchange failure) surface clear messages.
+  - Deps: T1.3.
+- **T1.7 Device code flow module.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
+  - Work: device code request, open verification URL in a tab, show user code,
+    polling at server interval, handle `authorization_pending`, `slow_down`,
+    `expired_token`, `access_denied`, token selection and audience check.
+  - Done when: mock device endpoint tests pass and polling stops on abort or
+    completion.
+  - Deps: T1.3.
+- **T1.8 Sign-in orchestration and identity storage.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: sign-in page flow (getSSOFlow, choose PKCE or device, forced device
+    option, errors, progress), generate and persist identity, start
+    `NetBirdClient` with JWT and identity, show connected status.
+  - Done when: end-to-end flow works against a mock IdP and management server
+    and against the real Entra setup when credentials are available.
+  - Deps: T1.2, T1.3, T1.6, T1.7.
+- **T1.9 Token and session lifecycle.**
+  - Owner: gpt 6.3 astra medium (`openai/gpt-6.3-astra#medium`).
+  - Work: persist refresh token and session deadline, refresh and call
+    `extendAuthSession`, prompt re-login when past recovery, mirror desktop's
+    session-extend and account-matching behavior, sign-out and reset paths.
+  - Done when: simulated expiry extends in place, expired peer prompts full
+    sign-in, sign-out and management URL change leave no usable tokens or
+    identity.
+  - Deps: T1.4, T1.8.
+- **T1.10 SSO tests, mock IdP fixture, and Entra runbook.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
+  - Work: unit tests for token parsing and expiry helpers, mock OAuth/device
+    server fixture, and a step-by-step manual verification runbook for Entra
+    (device flow toggle or redirect URI registration, placeholders only).
+  - Done when: tests run in CI script and the runbook covers PKCE, device
+    flow, MFA prompt, and error cases.
+  - Deps: T1.6, T1.7.
+- **T1.11 M1 security and gate review.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: review token storage, logging, logout, permission scope, OAuth
+    validation, and Go auth diffs; verify M1 acceptance criteria.
+  - Done when: M1 signed off or blocking findings fixed and rechecked.
+  - Deps: T1.5, T1.9, T1.10.
+
+### M2: Portal browsing MVP for a target app
+
+- **T2.1 Portal request protocol design.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: spec the JS/Go request protocol for streaming binary responses:
+    request IDs, headers with multiple values, body types, chunk framing,
+    abort, timeouts, SSE/WebSocket separation, error shape, message validation
+    rules between sandbox and portal.
+  - Done when: protocol note exists with examples and limits, reviewed by
+    security checklist from T0.7.
+  - Deps: T0.7.
+- **T2.2 Go WASM streaming binary request API.**
+  - Owner: gpt 6.3 astra medium (`openai/gpt-6.3-astra#medium`).
+  - Work: implement the protocol in `client/wasm`, binary-safe request and
+    response chunks, abort, multi-value headers, configurable timeout, keep
+    `proxyRequest` compatible, add Go tests.
+  - Done when: large binary and SSE-style responses stream through the bridge
+    without full buffering and abort releases resources.
+  - Deps: T2.1.
+- **T2.3 HTML and CSS rewriting engine.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: rewrite base URL, anchors, forms, `src`, `srcset`, styles, CSS
+    `url()` and `@import`, meta refresh, strip site CSP meta and headers,
+    encode original URLs for the portal router; thorough unit tests with
+    placeholder hosts.
+  - Done when: fixture pages and nested assets resolve only through the portal
+    and no absolute internal URL bypasses the router.
+  - Deps: T2.1.
+- **T2.4 Sandboxed renderer and bootstrap shim.**
+  - Owner: gpt 6.3 astra medium (`openai/gpt-6.3-astra#medium`).
+  - Work: sandboxed iframe lifecycle, opaque-origin document loading,
+    postMessage protocol with strict validation, shims for `fetch`,
+    `XMLHttpRequest`, `WebSocket`, link and form navigation, streaming
+    response assembly, resource cleanup.
+  - Done when: fixture app JS runs with zero `chrome.*` access, requests and
+    navigations stay in the portal, and malformed messages are rejected.
+  - Deps: T2.2, T2.3, T0.7.
+- **T2.5 Portal request layer, cookies, and redirects.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: wire portal to the Go streaming API, per-site cookie jar with
+    attributes, redirect handling, auth headers, caching headers policy,
+    request cancellation on navigation, downloads to blob URLs.
+  - Done when: fixture login flow sets and sends cookies, redirects work
+    without leaking tunneled URLs, and navigation cancels stale requests.
+  - Deps: T2.2, T2.3.
+- **T2.6 WebSocket shim over `dialWebSocket`.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: bridge sandbox `WebSocket` to the WASM `dialWebSocket` interface,
+    text and binary frames, close codes, error propagation, cleanup.
+  - Done when: fixture echo server round-trips text and binary messages and
+    closing the tab closes the tunnel WebSocket.
+  - Deps: T2.4, T2.5.
+- **T2.7 Portal UI shell.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
+  - Work: address bar, back/forward/reload, loading and error states,
+    connection indicator, sign-in and settings entry points, accessible
+    labels.
+  - Done when: basic navigation works with fixture pages and states match
+    portal request layer events.
+  - Deps: T2.5.
+- **T2.8 Extended fixture app.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
+  - Work: add login/cookie flow, streaming endpoint, binary asset, WebSocket
+    echo, frames or multipart form to T0.6 fixture, with placeholder names.
+  - Done when: fixture covers every M2 feature and runs from the test harness.
+  - Deps: T0.6.
+- **T2.9 M2 security review.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: audit sandbox escapes, message validation, URL handling, CSP
+    stripping risks, cookie isolation, secret leakage in errors/logs,
+    download handling.
+  - Done when: findings fixed and confirmed; security checklist updated.
+  - Deps: T2.4, T2.5, T2.6, T2.7.
+- **T2.10 Fixture end-to-end script and private-site acceptance runbook.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
+  - Work: scripted fixture walkthrough against the built extension and a
+    user-run acceptance checklist for the private site (no domain or data
+    recorded, results reported back only as pass/fail notes).
+  - Done when: fixture walkthrough passes and acceptance checklist is ready
+    for the user.
+  - Deps: T2.8, T2.9.
+
+### M3: Hardening, packaging, tests
+
+- **T3.1 Permissions audit and managed policy prefill.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: audit manifest and optional host permissions, remove unneeded
+    capabilities, add `chrome.storage.managed` support to prefill and lock
+    the management URL when policy exists.
+  - Done when: manifest has no `proxy` or `webRequest`, optional requests are
+    minimal and justified, and managed prefill works with a test policy file.
+  - Deps: T2.4.
+- **T3.2 Storage protection for keys and tokens.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: implement the storage decision from T0.7/T1.11, strict separation
+    of session and local storage, wipe routines, no secrets in logs or crash
+    reports, optional passphrase wrapping if approved.
+  - Done when: stored data matches the documented threat model and reset
+    leaves no recoverable secrets.
+  - Deps: T1.11, T2.9.
+- **T3.3 Test suite and CI build script.**
+  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Work: consolidate unit tests (rewriting, cookies, OAuth helpers, request
+    bridge), extension build plus WASM build script, lint and typecheck
+    commands.
+  - Done when: one command builds and runs all tests from a clean checkout on
+    this machine.
+  - Deps: T1.10, T2.10.
+- **T3.4 Edge Add-ons packaging assets.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`).
+  - Work: icons, manifest metadata, store descriptions, permission
+    justifications, privacy wording, stable extension key or ID instructions.
+  - Done when: a zip of the production build installs in Edge and all listing
+    text fields are drafted.
+  - Deps: T3.1.
+- **T3.5 Upstream contribution split.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: decide which Go changes go upstream, draft the discussion/issue
+    required by `AGENTS.md`, split Go changes into small independent PRs.
+  - Done when: a discussion draft and PR split list exist; no upstream PR is
+    opened before user approval.
+  - Deps: T1.5, T2.2.
+- **T3.6 Final review against plan and conventions.**
+  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Work: full diff review, verify AGENTS.md conventions on touched Go code
+    (`go fmt`, lint, tests), check milestone acceptance, unresolved risks,
+    and open questions in this plan.
+  - Done when: final report lists shipped scope, known gaps, and any
+    remaining user actions (Entra admin toggle and private-site acceptance).
+  - Deps: T3.2, T3.3, T3.4, T3.5.
+- **T3.7 User acceptance checklist execution.**
+  - Owner: deepseek flash 1214 (`opencode-go/deepseek-v4.1-flash`) prepares
+    the checklist and records pass/fail notes supplied by the user; the user
+    runs the checks.
+  - Done when: real management URL setup, Entra SSO sign-in, session
+    reconnect, and private-site load are recorded as pass or fail without
+    committing private hostnames or content.
+  - Deps: T2.10, T3.6.
+
 ## Open questions
 
 1. **Entra setup for the extension.** The IdP is Microsoft Entra ID. Still
