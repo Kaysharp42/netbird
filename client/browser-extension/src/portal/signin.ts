@@ -78,7 +78,10 @@ export function reduce(state: SignInState, event: SignInEvent): SignInState {
     case 'extendRequested':
       return state.kind === 'connected' ? { kind: 'fetching-flow' } : state
     case 'resumed':
-      return { kind: 'connected', email: event.email, notice: event.notice }
+      // Session extension also passes through starting-client after tokenObtained.
+      return inFlow(state) || (state.kind === 'starting-client' && !state.reconnect)
+        ? { kind: 'connected', email: event.email, notice: event.notice }
+        : state
     case 'permissionNeeded':
       return state.kind === 'fetching-flow' ? { kind: 'awaiting-permission', origins: event.origins } : state
     case 'flowStarted':

@@ -245,3 +245,46 @@ test('client start errors are explained, and login-required is recognised', () =
   assert.equal(isLoginRequired({ code: 'create_failed', message: 'code = InvalidArgument' }), false)
   assert.equal(isLoginRequired({ code: 'timeout', message: 'code = InvalidArgument' }), false)
 })
+
+test('R-4: an extend attempt from connected can resume only from its in-flow states', () => {
+  const connected: SignInState = { kind: 'connected', email: 'a@example.test' }
+  const fetching = reduce(connected, { type: 'extendRequested' })
+  assert.deepEqual(fetching, { kind: 'fetching-flow' })
+
+  const steps: SignInState[] = [
+    fetching,
+    { kind: 'awaiting-permission', origins: ['https://idp.example/*'] },
+    { kind: 'pkce' },
+    { kind: 'device-code', code },
+    { kind: 'starting-client', reconnect: false },
+  ]
+  for (const from of steps) {
+    const resumed = reduce(from, { type: 'resumed', email: 'a@example.test', notice: 'n' })
+    assert.deepEqual(resumed, { kind: 'connected', email: 'a@example.test', notice: 'n' }, from.kind)
+  }
+})
+
+test('R-4: a late resume is ignored outside the flow and during reconnect', () => {
+  const ignored: SignInState[] = [
+    { kind: 'ready', canReconnect: true, email: 'a@example.test' },
+    { kind: 'ready', canReconnect: false },
+    { kind: 'not-configured', reason: 'none' },
+    { kind: 'error', error: { message: 'x', retry: 'sign-in' }, canReconnect: false },
+    { kind: 'connected', email: 'b@example.test' },
+    { kind: 'starting-client', reconnect: true },
+  ]
+  for (const from of ignored) {
+    assert.equal(reduce(from, { type: 'resumed', email: 'a@example.test' }), from, from.kind)
+  }
+})
+
+test('R-4: sign-out during an extend, then a late resume, stays signed out', () => {
+  let s: SignInState = { kind: 'connected', email: 'a@example.test' }
+  s = reduce(s, { type: 'extendRequested' })
+  s = reduce(s, { type: 'flowStarted', flowKind: 'pkce' })
+  s = reduce(s, configured)
+  assert.equal(s.kind, 'ready')
+  const after = reduce(s, { type: 'resumed', email: 'a@example.test' })
+  assert.equal(after, s)
+  assert.equal(after.kind, 'ready')
+})
