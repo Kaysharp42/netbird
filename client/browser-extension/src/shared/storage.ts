@@ -10,7 +10,7 @@ export type StorageKey = (typeof StorageKey)[keyof typeof StorageKey]
 export interface LocalStorageShape {
   [StorageKey.managementURL]?: string
   [StorageKey.deviceName]?: string
-  // Shapes are defined by the identity and auth tasks (M1); unused until then.
+  // peerIdentity is a StoredIdentity (portal/identity.ts), validated on every read; authTokens is T1.9's.
   [StorageKey.peerIdentity]?: unknown
   [StorageKey.authTokens]?: unknown
 }

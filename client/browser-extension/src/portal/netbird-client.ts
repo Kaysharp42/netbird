@@ -4,6 +4,7 @@ import type {
   NetBirdClientConstructor,
   NetBirdClientHandle,
   NetBirdClientOptions,
+  NetBirdIdentity,
   NetBirdStatus,
   ProxyResponse,
 } from '../shared/netbird-types.ts'
@@ -17,7 +18,10 @@ export interface Credential {
 export interface ConnectConfig {
   managementURL: string
   deviceName: string
-  credential: Credential
+  /** Optional when `identity` is set: an already registered peer logs in with its keys alone. */
+  credential?: Credential
+  /** Persisted peer keys; may accompany a JWT or setup key. */
+  identity?: NetBirdIdentity
 }
 
 export type ClientState = 'idle' | 'connecting' | 'connected' | 'stopping' | 'failed'
@@ -77,16 +81,21 @@ export class PortalClient {
       return fail('already_started', `Cannot connect while ${this.current}`)
     }
     const managementURL = config.managementURL.trim()
-    const secret = config.credential.value.trim()
+    const { credential, identity } = config
+    const secret = credential?.value.trim() ?? ''
     // Go falls back to its built-in default server for an empty URL, which must never happen here.
     if (managementURL === '') return fail('invalid_argument', 'Management URL is not configured')
-    if (secret === '') return fail('invalid_argument', 'Enter a setup key or JWT')
+    if (credential === undefined && identity === undefined) return fail('invalid_argument', 'A credential or a saved identity is required')
+    if (credential !== undefined && secret === '') return fail('invalid_argument', 'Enter a setup key or JWT')
 
     const options: NetBirdClientOptions = {
       managementURL,
       deviceName: config.deviceName,
-      ...(config.credential.kind === 'jwt' ? { jwtToken: secret } : { setupKey: secret }),
+      ...(credential === undefined ? {} : credential.kind === 'jwt' ? { jwtToken: secret } : { setupKey: secret }),
+      ...(identity === undefined ? {} : { identity }),
     }
+    // Go errors name fields, not values, but never let a key or token reach the UI.
+    const secrets = identity === undefined ? [secret] : [secret, identity.wireguardKey, identity.authKey, identity.sshKey]
     this.setState('connecting')
 
     let handle: NetBirdClientHandle
@@ -94,7 +103,7 @@ export class PortalClient {
       handle = await withTimeout((async () => new this.ctor(options))(), this.timeouts.create, 'Creating client')
     } catch (e) {
       this.setState('failed')
-      return { ok: false, error: normalizeError(e, 'create_failed', [secret]) }
+      return { ok: false, error: normalizeError(e, 'create_failed', secrets) }
     }
 
     try {
@@ -107,7 +116,7 @@ export class PortalClient {
       if (e instanceof TimeoutError) {
         void withTimeout(settle(handle.stop()), this.timeouts.stop, 'Stopping client').catch(() => {})
       }
-      return { ok: false, error: normalizeError(e, 'start_failed', [secret]) }
+      return { ok: false, error: normalizeError(e, 'start_failed', secrets) }
     }
 
     this.handle = handle
@@ -176,22 +185,38 @@ export class PortalClient {
   }
 }
 
+/** Timer functions startPolling uses, injectable so tests do not depend on real time. */
+export interface Timers {
+  setTimeout(fn: () => void, ms: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+const realTimers: Timers = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
+
 /**
  * Calls `poll` now and then `intervalMs` after each result, never overlapping.
  * `poll` must not reject. Returns a function that stops the loop.
  */
-export function startPolling<T>(poll: () => Promise<T>, intervalMs: number, onResult: (value: T) => void): () => void {
+export function startPolling<T>(
+  poll: () => Promise<T>,
+  intervalMs: number,
+  onResult: (value: T) => void,
+  timers: Timers = realTimers,
+): () => void {
   let stopped = false
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let timer: unknown
   const tick = async (): Promise<void> => {
     const value = await poll()
     if (stopped) return
     onResult(value)
-    timer = setTimeout(() => void tick(), intervalMs)
+    timer = timers.setTimeout(() => void tick(), intervalMs)
   }
   void tick()
   return () => {
     stopped = true
-    clearTimeout(timer)
+    timers.clearTimeout(timer)
   }
 }

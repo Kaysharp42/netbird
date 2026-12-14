@@ -4,10 +4,11 @@ import type {
   NetBirdClientConstructor,
   NetBirdClientHandle,
   NetBirdClientOptions,
+  NetBirdIdentity,
   ProxyRequest,
   ProxyResponse,
 } from '../shared/netbird-types.ts'
-import { PortalClient, startPolling, type ClientState, type ConnectConfig, type Timeouts } from './netbird-client.ts'
+import { PortalClient, startPolling, type ClientState, type ConnectConfig, type Timeouts, type Timers } from './netbird-client.ts'
 
 const FAST: Timeouts = { create: 30, start: 30, stop: 30, status: 30, request: 30 }
 const SECRET = 'SETUP-KEY-0000-1111'
@@ -244,27 +245,113 @@ test('a failing or hanging stop is reported but leaves the client idle and recon
   assert.equal((await client.connect(config())).ok, true)
 })
 
+// Timers and polls that only advance when the test says so: no real time, so no flakes under load.
+function manualTimers() {
+  const scheduled = new Map<number, { fn: () => void; ms: number }>()
+  let next = 1
+  const timers: Timers = {
+    setTimeout: (fn, ms) => {
+      scheduled.set(next, { fn, ms })
+      return next++
+    },
+    clearTimeout: (handle) => void scheduled.delete(handle as number),
+  }
+  return {
+    timers,
+    pending: () => [...scheduled.values()],
+    fire() {
+      const [id, timer] = [...scheduled.entries()][0] ?? []
+      assert.ok(id !== undefined && timer !== undefined, 'a timer should be pending')
+      scheduled.delete(id)
+      timer.fn()
+    },
+  }
+}
+
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
+
 test('startPolling polls repeatedly without overlapping and stops on request', async () => {
-  let active = 0
-  let maxActive = 0
-  let count = 0
+  const clock = manualTimers()
+  const inFlight: ((n: number) => void)[] = []
+  let started = 0
   const results: number[] = []
   const stop = startPolling(
-    async () => {
-      active++
-      maxActive = Math.max(maxActive, active)
-      await new Promise((r) => setTimeout(r, 8))
-      active--
-      return ++count
-    },
-    2,
+    () => new Promise<number>((resolve) => (started++, inFlight.push(resolve))),
+    2000,
     (n) => results.push(n),
+    clock.timers,
   )
-  await new Promise((r) => setTimeout(r, 80))
+
+  // The first poll starts at once. No timer exists while it is running, so polls cannot overlap.
+  assert.equal(started, 1)
+  assert.equal(clock.pending().length, 0)
+
+  inFlight.shift()!(1)
+  await settle()
+  assert.deepEqual(results, [1])
+  assert.deepEqual(clock.pending().map((t) => t.ms), [2000])
+  assert.equal(started, 1)
+
+  clock.fire()
+  assert.equal(started, 2)
+  inFlight.shift()!(2)
+  await settle()
+  assert.deepEqual(results, [1, 2])
+
+  // A poll that finishes after stop() is dropped and schedules nothing.
+  clock.fire()
+  assert.equal(started, 3)
   stop()
-  const seen = results.length
-  assert.ok(seen >= 3, `expected several polls, got ${seen}`)
-  assert.equal(maxActive, 1)
-  await new Promise((r) => setTimeout(r, 40))
-  assert.equal(results.length, seen)
+  inFlight.shift()!(3)
+  await settle()
+  assert.deepEqual(results, [1, 2])
+  assert.equal(clock.pending().length, 0)
+})
+
+test('stop() cancels a pending poll timer', async () => {
+  const clock = manualTimers()
+  const stop = startPolling(() => Promise.resolve(1), 1000, () => {}, clock.timers)
+  await settle()
+  assert.equal(clock.pending().length, 1)
+  stop()
+  assert.equal(clock.pending().length, 0)
+})
+
+const IDENTITY: NetBirdIdentity = {
+  version: 1,
+  wireguardKey: 'WG-KEY-SECRET-0123456789',
+  authKey: 'AUTH-KEY-SECRET-0123456789',
+  sshKey: '-----BEGIN PRIVATE KEY-----\nSSH-SECRET\n-----END PRIVATE KEY-----',
+}
+
+test('connect with a JWT and an identity passes both to Go; identity alone passes no credential', async () => {
+  const f = fake()
+  const client = new PortalClient(f.ctor, undefined, FAST)
+  await client.connect(config({ credential: { kind: 'jwt', value: SECRET }, identity: IDENTITY }))
+  assert.deepEqual(f.seen[0], { managementURL: 'https://mgmt.example', deviceName: 'Test Device', jwtToken: SECRET, identity: IDENTITY })
+  await client.disconnect()
+
+  const { credential: _unused, ...identityOnly } = config({ identity: IDENTITY })
+  await client.connect(identityOnly)
+  assert.deepEqual(f.seen[1], { managementURL: 'https://mgmt.example', deviceName: 'Test Device', identity: IDENTITY })
+})
+
+test('connect needs a credential or an identity, and an empty credential is still refused', async () => {
+  const f = fake()
+  const client = new PortalClient(f.ctor, undefined, FAST)
+  const { credential: _unused, ...none } = config()
+  const r = await client.connect(none)
+  assert.equal(r.ok === false && r.error.code, 'invalid_argument')
+  const empty = await client.connect(config({ credential: { kind: 'jwt', value: ' ' }, identity: IDENTITY }))
+  assert.equal(empty.ok === false && empty.error.code, 'invalid_argument')
+  assert.equal(f.seen.length, 0)
+})
+
+test('errors never carry the identity keys or the JWT', async () => {
+  const f = fake({ start: () => Promise.reject(`login: bad ${IDENTITY.wireguardKey} ${IDENTITY.authKey} ${SECRET}`) })
+  const r = await new PortalClient(f.ctor, undefined, FAST).connect(config({ credential: { kind: 'jwt', value: SECRET }, identity: IDENTITY }))
+  assert.equal(r.ok, false)
+  if (!r.ok) {
+    for (const secret of [IDENTITY.wireguardKey, IDENTITY.authKey, SECRET]) assert.ok(!r.error.message.includes(secret))
+  }
 })

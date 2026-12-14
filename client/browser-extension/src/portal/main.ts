@@ -1,11 +1,16 @@
 import { normalizeError } from '../shared/netbird-errors.ts'
 import type { ResponseView } from '../shared/netbird-request.ts'
 import { summarizeStatus } from '../shared/netbird-status.ts'
+import type { NetBirdGlobals, NetBirdStatus } from '../shared/netbird-types.ts'
+import { runDeviceFlow } from '../shared/oauth/device.ts'
+import { runPkceFlow } from '../shared/oauth/pkce.ts'
 import { loadPortalConfig, type PortalConfig } from './config.ts'
+import { chromeLocalStore } from './identity.ts'
 import { PortalClient, startPolling, type ClientState, type Result } from './netbird-client.ts'
 import { acquirePortalLock } from './portal-lock.ts'
+import { SignInController } from './signin-controller.ts'
+import { describeState, initialState, isBusy, type SignInView } from './signin.ts'
 import { loadRuntime } from './wasm-runtime.ts'
-import type { NetBirdStatus } from '../shared/netbird-types.ts'
 
 const STATUS_POLL_MS = 3000
 
@@ -27,12 +32,83 @@ function showOnly(root: HTMLElement, message: string): void {
   root.replaceChildren(el('h1', {}, 'NetBird Portal'), el('p', { role: 'alert' }, message))
 }
 
-function buildUi(root: HTMLElement) {
-  const configNote = el('p', { id: 'config-note' })
-  const permissionNote = el('p', { role: 'status' })
-  const runtimeNote = el('p', { role: 'status' }, 'Loading the NetBird runtime...')
-  const settingsLink = el('a', { href: 'options.html', target: '_blank', rel: 'noopener' }, 'Open settings')
+function button(label: string): HTMLButtonElement {
+  return el('button', { type: 'button' }, label)
+}
 
+function buildSignInPanel() {
+  const status = el('p', { role: 'status' })
+  const notice = el('p', { role: 'status' })
+  const error = el('p', { role: 'alert' })
+
+  const hostList = el('ul')
+  const hostBox = el('div', {}, el('p', {}, 'Access requested for:'), hostList)
+
+  const userCode = el('output', { tabindex: '0', 'aria-labelledby': 'user-code-label' })
+  const copyButton = button('Copy code')
+  const copyNote = el('span', { role: 'status' })
+  const verification = el('p')
+  const codeBox = el(
+    'div',
+    {},
+    el('p', {}, el('span', { id: 'user-code-label' }, 'Device code: '), userCode, ' ', copyButton, ' ', copyNote),
+    verification,
+  )
+
+  const signIn = button('Sign in')
+  const useDeviceCode = button('Use device code instead')
+  const reconnect = button('Reconnect')
+  const proceed = button('Allow access and continue')
+  const cancel = button('Cancel')
+  const signOut = button('Sign out')
+  const buttons = el('p', {}, signIn, ' ', useDeviceCode, ' ', reconnect, ' ', proceed, ' ', cancel, ' ', signOut)
+
+  const section = el('section', { 'aria-labelledby': 'signin-heading' }, el('h2', { id: 'signin-heading' }, 'Sign in'), status, notice, error, hostBox, codeBox, buttons)
+
+  return {
+    section,
+    signIn,
+    useDeviceCode,
+    reconnect,
+    proceed,
+    cancel,
+    signOut,
+    copyButton,
+    codeText: () => userCode.textContent ?? '',
+    setCopyNote: (text: string) => {
+      copyNote.textContent = text
+    },
+    // `enabled` gates the actions that start something; Cancel and Sign out always work.
+    set(view: SignInView, enabled: boolean) {
+      status.textContent = view.status
+      notice.textContent = view.notice ?? ''
+      error.textContent = view.error ?? ''
+      hostList.replaceChildren(...view.hosts.map((h) => el('li', {}, h)))
+      hostBox.hidden = view.hosts.length === 0
+      codeBox.hidden = view.code === undefined
+      if (view.code) {
+        userCode.textContent = view.code.userCode
+        verification.textContent = `Sign-in page: ${view.code.verificationUri}. The code expires at ${new Date(view.code.expiresAt).toLocaleTimeString()}.`
+      } else {
+        userCode.textContent = ''
+        verification.textContent = ''
+        copyNote.textContent = ''
+      }
+      signIn.hidden = view.signIn === undefined
+      if (view.signIn !== undefined) signIn.textContent = view.signIn
+      useDeviceCode.hidden = !view.useDeviceCode
+      reconnect.hidden = !view.reconnect
+      reconnect.textContent = view.reconnectLabel
+      proceed.hidden = !view.proceed
+      cancel.hidden = !view.cancel
+      signOut.hidden = !view.signOut
+      signIn.disabled = useDeviceCode.disabled = reconnect.disabled = proceed.disabled = !enabled
+    },
+  }
+}
+
+// M0 setup-key path: dev builds only. In release builds this is never called, so the form does not exist.
+function buildDevPanel() {
   const kindRadios = [
     { value: 'setupKey', label: 'Setup key' },
     { value: 'jwt', label: 'JWT' },
@@ -49,15 +125,42 @@ function buildUi(root: HTMLElement) {
   })
   const connectButton = el('button', { type: 'submit' }, 'Connect')
   const disconnectButton = el('button', { type: 'button' }, 'Disconnect')
-  const connectForm = el(
+  const form = el(
     'form',
-    { 'aria-labelledby': 'connect-heading' },
-    el('h2', { id: 'connect-heading' }, 'Connect'),
+    { 'aria-labelledby': 'dev-connect-heading' },
+    el('h2', { id: 'dev-connect-heading' }, 'Developer build: connect with a setup key or JWT'),
     el('fieldset', {}, el('legend', {}, 'Credential type'), ...kindRadios.map((r) => r.label)),
     el('p', {}, el('label', { for: 'credential' }, 'Credential (kept in memory, cleared on Connect)'), el('br'), credentialInput),
     el('p', {}, connectButton, ' ', disconnectButton),
   )
-  const errorNote = el('p', { role: 'alert' })
+  const error = el('p', { role: 'alert' })
+  return {
+    section: el('section', {}, form, error),
+    form,
+    disconnectButton,
+    credentialInput,
+    selectedKind: (): 'setupKey' | 'jwt' => (kindRadios[1]!.input.checked ? 'jwt' : 'setupKey'),
+    setError: (text: string) => {
+      error.textContent = text
+    },
+    setEnabled(flags: { connect: boolean; disconnect: boolean }) {
+      connectButton.disabled = !flags.connect
+      disconnectButton.disabled = !flags.disconnect
+      credentialInput.disabled = !flags.connect
+      for (const r of kindRadios) r.input.disabled = !flags.connect
+    },
+  }
+}
+
+function buildUi(root: HTMLElement) {
+  const configNote = el('p', { id: 'config-note' })
+  const configProblem = el('p', { role: 'alert' })
+  const permissionNote = el('p', { role: 'status' })
+  const runtimeNote = el('p', { role: 'status' }, 'Loading the NetBird runtime...')
+  const settingsLink = el('a', { href: 'options.html', target: '_blank', rel: 'noopener' }, 'Open settings')
+
+  const signIn = buildSignInPanel()
+  const dev = __DEV__ ? buildDevPanel() : undefined
 
   const clientState = el('p', { role: 'status' })
   const statusList = el('dl')
@@ -88,44 +191,37 @@ function buildUi(root: HTMLElement) {
   root.replaceChildren(
     el('h1', {}, 'NetBird Portal'),
     configNote,
+    configProblem,
     el('p', {}, settingsLink),
     permissionNote,
     runtimeNote,
-    connectForm,
-    errorNote,
+    signIn.section,
+    ...(dev ? [dev.section] : []),
     statusPanel,
     fetchForm,
     fetchResult,
   )
 
   return {
-    connectForm,
+    signIn,
+    dev,
     fetchForm,
-    disconnectButton,
-    credentialInput,
     urlInput,
-    selectedKind: (): 'setupKey' | 'jwt' => (kindRadios[1]!.input.checked ? 'jwt' : 'setupKey'),
     setConfig(config: PortalConfig, permissionGranted: boolean | undefined) {
       configNote.textContent = config.managementURL
         ? `Management URL: ${config.managementURL} (device name: ${config.deviceName})`
-        : 'No management URL is configured. Set it in the settings before connecting.'
+        : 'No management URL is configured. Set it in the settings before signing in.'
+      configProblem.textContent = config.invalid ?? ''
       permissionNote.textContent =
         config.managementURL && permissionGranted === false
-          ? 'This browser has not granted access to the management origin. Grant it in the settings.'
+          ? 'This browser has not granted access to the management origin. Grant it in the settings, or when asked during sign-in.'
           : ''
     },
     setRuntimeNote: (text: string) => {
       runtimeNote.textContent = text
     },
-    setError: (text: string) => {
-      errorNote.textContent = text
-    },
-    setEnabled(flags: { connect: boolean; disconnect: boolean; fetch: boolean; editCredential: boolean }) {
-      connectButton.disabled = !flags.connect
-      disconnectButton.disabled = !flags.disconnect
-      fetchButton.disabled = !flags.fetch
-      credentialInput.disabled = !flags.editCredential
-      for (const r of kindRadios) r.input.disabled = !flags.editCredential
+    setFetchEnabled: (enabled: boolean) => {
+      fetchButton.disabled = !enabled
     },
     setClientState: (state: ClientState) => {
       clientState.textContent = `Client: ${state}`
@@ -211,26 +307,33 @@ async function main(): Promise<void> {
   const refreshConfig = async (): Promise<void> => {
     config = await loadPortalConfig()
     ui.setConfig(config, await permissionGranted(config))
+    await controller?.setConfig(config)
     render()
   }
 
   let client: PortalClient | undefined
-  let runtimeReady = false
+  let controller: SignInController | undefined
+  let runtime: 'loading' | 'ready' | 'unavailable' = 'loading'
   let stopPolling: (() => void) | undefined
 
   function render(): void {
-    const state = client?.state ?? 'idle'
-    const idle = runtimeReady && (state === 'idle' || state === 'failed')
-    ui.setEnabled({
-      connect: idle && config.managementURL !== undefined,
-      disconnect: state === 'connected',
-      fetch: state === 'connected',
-      editCredential: idle,
+    const clientState = client?.state ?? 'idle'
+    const clientIdle = runtime === 'ready' && (clientState === 'idle' || clientState === 'failed')
+    if (controller) {
+      ui.signIn.set(describeState(controller.state), clientIdle)
+    } else {
+      const status = runtime === 'loading' ? 'Waiting for the NetBird runtime...' : 'Sign-in is unavailable until the NetBird runtime loads.'
+      ui.signIn.set({ ...describeState(initialState), status }, false)
+    }
+    ui.dev?.setEnabled({
+      connect: clientIdle && config.managementURL !== undefined && (controller === undefined || !isBusy(controller.state)),
+      disconnect: clientState === 'connected',
     })
-    ui.setClientState(state)
+    ui.setFetchEnabled(clientState === 'connected')
+    ui.setClientState(clientState)
   }
 
-  function onState(state: ClientState): void {
+  function onClientState(state: ClientState): void {
     stopPolling?.()
     stopPolling = undefined
     if (state === 'connected' && client) {
@@ -248,26 +351,41 @@ async function main(): Promise<void> {
     if (area === 'local') void refreshConfig()
   })
 
-  ui.connectForm.addEventListener('submit', (event) => {
+  const { signIn } = ui
+  signIn.signIn.addEventListener('click', () => void controller?.beginSignIn(false))
+  signIn.useDeviceCode.addEventListener('click', () => void controller?.beginSignIn(true))
+  signIn.reconnect.addEventListener('click', () => void controller?.reconnect())
+  // controller.continueSignIn asks for the permission before its first await, inside this click's gesture.
+  signIn.proceed.addEventListener('click', () => void controller?.continueSignIn())
+  signIn.cancel.addEventListener('click', () => void controller?.cancel())
+  signIn.signOut.addEventListener('click', () => void controller?.signOut())
+  signIn.copyButton.addEventListener('click', () => {
+    navigator.clipboard.writeText(signIn.codeText()).then(
+      () => signIn.setCopyNote('Copied.'),
+      () => signIn.setCopyNote('Could not copy. Select the code and copy it manually.'),
+    )
+  })
+
+  const dev = ui.dev
+  dev?.form.addEventListener('submit', (event) => {
     event.preventDefault()
     void (async () => {
       if (!client) return
       await refreshConfig()
-      const value = ui.credentialInput.value
-      ui.credentialInput.value = ''
-      ui.setError('')
+      const value = dev.credentialInput.value
+      dev.credentialInput.value = ''
+      dev.setError('')
       const result = await client.connect({
         managementURL: config.managementURL ?? '',
         deviceName: config.deviceName,
-        credential: { kind: ui.selectedKind(), value },
+        credential: { kind: dev.selectedKind(), value },
       })
-      if (!result.ok) ui.setError(`${result.error.code}: ${result.error.message}`)
+      if (!result.ok) dev.setError(`${result.error.code}: ${result.error.message}`)
     })()
   })
-
-  ui.disconnectButton.addEventListener('click', () => {
+  dev?.disconnectButton.addEventListener('click', () => {
     void client?.disconnect().then((result) => {
-      if (!result.ok) ui.setError(`${result.error.code}: ${result.error.message}`)
+      if (!result.ok) dev.setError(`${result.error.code}: ${result.error.message}`)
     })
   })
 
@@ -281,20 +399,58 @@ async function main(): Promise<void> {
   })
 
   try {
-    const runtime = await loadRuntime()
-    client = new PortalClient(runtime.NetBirdClient, onState)
-    runtimeReady = true
+    const wasm = await loadRuntime()
+    const portalClient = new PortalClient(wasm.NetBirdClient, onClientState)
+    client = portalClient
+    runtime = 'ready'
     ui.setRuntimeNote('NetBird runtime ready.')
-    const stopOnUnload = (): void => void client?.disconnect()
+    const stopOnUnload = (): void => void portalClient.disconnect()
     window.addEventListener('pagehide', stopOnUnload)
     window.addEventListener('beforeunload', stopOnUnload)
-    void runtime.exited.then((error) => {
-      runtimeReady = false
+    void wasm.exited.then((error) => {
+      runtime = 'unavailable'
       ui.setRuntimeNote(`${error.message}. Reload this tab to start again.`)
       render()
     })
+
+    const globals = globalThis as unknown as NetBirdGlobals
+    const { getSSOFlow, netbirdGenerateIdentity } = globals
+    if (typeof getSSOFlow !== 'function' || typeof netbirdGenerateIdentity !== 'function') {
+      throw new Error('this build of the NetBird runtime has no sign-in support')
+    }
+    controller = new SignInController({
+      getSSOFlow: (options) => getSSOFlow(options),
+      generateIdentity: () => netbirdGenerateIdentity(),
+      runPkce: (flow, signal) =>
+        runPkceFlow(flow, {
+          redirectUri: chrome.identity.getRedirectURL(),
+          launchWebAuthFlow: (details) => chrome.identity.launchWebAuthFlow(details),
+          allowInsecureHttp: __DEV__,
+          signal,
+        }),
+      runDevice: (flow, signal, onCode) =>
+        runDeviceFlow(flow, {
+          onCode,
+          openVerification: async (url) => {
+            await chrome.tabs.create({ url })
+          },
+          allowInsecureHttp: __DEV__,
+          signal,
+        }),
+      permissions: {
+        contains: (origins) => chrome.permissions.contains({ origins }),
+        request: (origins) => chrome.permissions.request({ origins }),
+      },
+      store: chromeLocalStore,
+      client: portalClient,
+      allowHttp: __DEV__,
+      redirectUri: chrome.identity.getRedirectURL(),
+      onState: () => render(),
+    })
+    await controller.setConfig(config)
   } catch (e) {
     ui.setRuntimeNote(`Could not load the NetBird runtime: ${normalizeError(e, 'wasm_load').message}`)
+    if (runtime !== 'ready') runtime = 'unavailable'
   }
   render()
 }

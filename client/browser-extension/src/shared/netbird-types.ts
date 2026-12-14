@@ -168,7 +168,7 @@ export interface SSOFlow {
   loginFlag: number
 }
 
-/** Argument of getSSOFlow (sso_js.go parseSSOFlowRequest). Go also accepts `preferDevice` as an alias of forceDevice. */
+/** Argument of getSSOFlow (sso_js.go parseSSOFlowRequest). Pass `identity` whenever one is stored (always together with `sessionExtend`). */
 export interface GetSSOFlowOptions {
   managementURL: string
   identity?: NetBirdIdentity
@@ -190,8 +190,12 @@ export interface ExtendAuthSessionRejection {
 
 /** What createClientObject returns (main.go:859-890). Each method returns a Promise unless noted. */
 export interface NetBirdClientHandle {
-  /** The keys the client logs in with; null only if the client has no config (sso_js.go:72-83). Synchronous. */
-  identity(): NetBirdIdentity | null
+  /**
+   * The keys the client logs in with; resolves null only if the client has no config. Async since
+   * review T1.5: do not call it while start() or stop() is running. Prefer the identity you
+   * generated with netbirdGenerateIdentity() and stored yourself.
+   */
+  identity(): Promise<NetBirdIdentity | null>
   /** SSO session deadline, RFC 3339 UTC, or null when unknown; a past value means expired. Synchronous. */
   sessionDeadline(): string | null
   /** Resolves with the new deadline (null when the peer is not eligible); rejects ExtendAuthSessionRejection. Go times out after 30 s. */
