@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "NetBird Portal",
+  "version": "0.0.1",
+  "description": "Reach NetBird-only web services from this browser profile without installing the NetBird agent.",
+  "permissions": ["storage", "identity"],
+  "optional_host_permissions": ["https://*/*"],
+  "action": {
+    "default_title": "NetBird Portal",
+    "default_popup": "popup.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "sandbox": {
+    "pages": ["renderer.html"]
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+    "sandbox": "sandbox allow-scripts allow-forms allow-modals allow-popups; script-src 'self'; object-src 'self'; connect-src 'none'"
+  }
+}

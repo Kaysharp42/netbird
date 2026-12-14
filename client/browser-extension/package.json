@@ -1,0 +1,21 @@
+{
+  "name": "netbird-edge-extension",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "NetBird Portal: Edge (Chromium MV3) extension hosting the NetBird WASM client",
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build": "node scripts/build.mjs --wasm-if-missing",
+    "build:ext": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"src/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/chrome": "0.3.10",
+    "@types/node": "26.6.12",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}
