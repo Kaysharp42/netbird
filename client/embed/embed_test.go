@@ -28,6 +28,7 @@ import (
 	nbgrpc "github.com/netbirdio/netbird/management/internals/shared/grpc"
 	mgmt "github.com/netbirdio/netbird/management/server"
 	"github.com/netbirdio/netbird/management/server/activity"
+	nbauth "github.com/netbirdio/netbird/management/server/auth"
 	nbcache "github.com/netbirdio/netbird/management/server/cache"
 	"github.com/netbirdio/netbird/management/server/groups"
 	"github.com/netbirdio/netbird/management/server/integrations/integrated_validator/validator"
@@ -185,6 +186,13 @@ func startSignal(t *testing.T, register bool) string {
 
 func startManagement(t *testing.T, signalAddr string, mutate ...func(*config.Config)) (string, store.Store) {
 	t.Helper()
+	return startManagementAuth(t, signalAddr, nil, mutate...)
+}
+
+// startManagementAuth is startManagement with a JWT validator, for tests that
+// enroll peers with a JWT or extend their session.
+func startManagementAuth(t *testing.T, signalAddr string, authManager nbauth.Manager, mutate ...func(*config.Config)) (string, store.Store) {
+	t.Helper()
 
 	cfg := &config.Config{
 		Stuns:      []*config.Host{},
@@ -271,7 +279,7 @@ func startManagement(t *testing.T, signalAddr string, mutate ...func(*config.Con
 	secretsManager, err := nbgrpc.NewTimeBasedAuthSecretsManager(updateManager, cfg.TURNConfig, cfg.Relay, settingsMockManager, groupsManager)
 	require.NoError(t, err)
 
-	mgmtServer, err := nbgrpc.NewServer(cfg, accountManager, settingsMockManager, jobManager, secretsManager, nil, nil, iv, networkMapController, nil, nil)
+	mgmtServer, err := nbgrpc.NewServer(cfg, accountManager, settingsMockManager, jobManager, secretsManager, nil, authManager, iv, networkMapController, nil, nil)
 	require.NoError(t, err)
 	mgmtProto.RegisterManagementServiceServer(s, mgmtServer)
 

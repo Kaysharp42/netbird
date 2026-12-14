@@ -3,6 +3,7 @@ package embed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -140,6 +141,10 @@ func TestFetchSSOFlowInvalidConfig(t *testing.T) {
 		"authorize":      func(c *mgmProto.ProviderConfig) { c.AuthorizationEndpoint = "" },
 		"scope":          func(c *mgmProto.ProviderConfig) { c.Scope = "" },
 		"redirects":      func(c *mgmProto.ProviderConfig) { c.RedirectURLs = nil },
+		"authorize http": func(c *mgmProto.ProviderConfig) { c.AuthorizationEndpoint = "http://idp.example/authorize" },
+		"token http":     func(c *mgmProto.ProviderConfig) { c.TokenEndpoint = "http://idp.example/token" },
+		"authorize bare": func(c *mgmProto.ProviderConfig) { c.AuthorizationEndpoint = "idp.example/authorize" },
+		"token no host":  func(c *mgmProto.ProviderConfig) { c.TokenEndpoint = "https:///token" },
 	} {
 		t.Run("pkce "+name, func(t *testing.T) {
 			p := pkceProto()
@@ -153,6 +158,9 @@ func TestFetchSSOFlowInvalidConfig(t *testing.T) {
 		"client id":       func(c *mgmProto.ProviderConfig) { c.ClientID = "" },
 		"token endpoint":  func(c *mgmProto.ProviderConfig) { c.TokenEndpoint = "" },
 		"device endpoint": func(c *mgmProto.ProviderConfig) { c.DeviceAuthEndpoint = "" },
+		"device http":     func(c *mgmProto.ProviderConfig) { c.DeviceAuthEndpoint = "http://idp.example/device" },
+		"token http":      func(c *mgmProto.ProviderConfig) { c.TokenEndpoint = "http://idp.example/token" },
+		"token ftp":       func(c *mgmProto.ProviderConfig) { c.TokenEndpoint = "ftp://idp.example/token" },
 	} {
 		t.Run("device "+name, func(t *testing.T) {
 			d := deviceProto()
@@ -163,6 +171,55 @@ func TestFetchSSOFlowInvalidConfig(t *testing.T) {
 	}
 	_, err := fetchSSOFlow(&fakeFlowSource{pkce: &mgmProto.PKCEAuthorizationFlow{}}, false, false)
 	assert.Equal(t, SSOErrInvalidConfig, ssoCode(t, err), "a missing provider config is invalid")
+}
+
+func TestFetchSSOFlowEndpointSchemes(t *testing.T) {
+	for endpoint, ok := range map[string]bool{
+		"https://idp.example/x":          true,
+		"http://localhost:8080/x":        true,
+		"http://LOCALHOST/x":             true,
+		"http://127.0.0.1:5556/x":        true,
+		"http://127.8.9.10/x":            true,
+		"http://[::1]:5556/x":            true,
+		"http://idp.example/x":           false,
+		"http://localhost.evil.example/": false,
+		"http://127.0.0.1.evil.example/": false,
+		"http://10.0.0.1/x":              false,
+		"http://0.0.0.0/x":               false,
+		"ftp://idp.example/x":            false,
+		"javascript:alert(1)":            false,
+		"//idp.example/x":                false,
+		"idp.example/x":                  false,
+		"https:///x":                     false,
+		"https://%zz/x":                  false,
+	} {
+		t.Run(endpoint, func(t *testing.T) {
+			p := pkceProto()
+			p.ProviderConfig.AuthorizationEndpoint = endpoint
+			_, err := fetchSSOFlow(&fakeFlowSource{pkce: p}, false, false)
+			d := deviceProto()
+			d.ProviderConfig.DeviceAuthEndpoint = endpoint
+			_, derr := fetchSSOFlow(&fakeFlowSource{device: d}, true, false)
+			if ok {
+				assert.NoError(t, err, "pkce authorization endpoint")
+				assert.NoError(t, derr, "device endpoint")
+				return
+			}
+			assert.Equal(t, SSOErrInvalidConfig, ssoCode(t, err))
+			assert.ErrorContains(t, err, "Authorization Auth Endpoint must be an https URL")
+			assert.Equal(t, SSOErrInvalidConfig, ssoCode(t, derr))
+			assert.ErrorContains(t, derr, "Device Auth Endpoint must be an https URL")
+			assert.NotContains(t, err.Error(), endpoint, "the error names the field, not the value")
+		})
+	}
+}
+
+func TestFetchSSOFlowRedirectURLsNotValidated(t *testing.T) {
+	p := pkceProto()
+	p.ProviderConfig.RedirectURLs = []string{"http://evil.example/cb", "chrome-extension://abc/"}
+	flow, err := fetchSSOFlow(&fakeFlowSource{pkce: p}, false, false)
+	require.NoError(t, err)
+	assert.Equal(t, p.ProviderConfig.RedirectURLs, flow.RedirectURLs, "redirect URLs pass through for the caller to choose")
 }
 
 func TestFetchSSOFlowErrorCodes(t *testing.T) {
@@ -179,6 +236,8 @@ func TestFetchSSOFlowErrorCodes(t *testing.T) {
 		{"deadline on pkce", status.Error(codes.DeadlineExceeded, "slow"), nil, SSOErrUnreachable},
 		{"context deadline", fmt.Errorf("rpc: %w", context.DeadlineExceeded), nil, SSOErrUnreachable},
 		{"unavailable on device", notFound, status.Error(codes.Unavailable, "down"), SSOErrUnreachable},
+		{"client not ready on pkce", errors.New("no connection to management in order to get pkce authorization flow"), nil, SSOErrUnreachable},
+		{"client not ready on device", notFound, errors.New("no connection to management in order to get device authorization flow"), SSOErrUnreachable},
 		{"server failure", status.Error(codes.Internal, "boom"), nil, SSOErrManagement},
 		{"invalid argument", status.Error(codes.InvalidArgument, "bad"), nil, SSOErrManagement},
 		{"plain error", fmt.Errorf("decrypt failed"), nil, SSOErrManagement},

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -84,8 +87,10 @@ type ssoFlowSource interface {
 
 // GetSSOFlow asks management for the PKCE flow, falling back to the device flow on
 // NotFound or Unimplemented, like auth.GetOAuthFlow. forceDevice skips PKCE.
-// A nil id uses a throwaway key: management does not look the peer up for these calls.
-// Every error is an *SSOFlowError.
+// A nil id uses a throwaway key: the key encrypts the exchange, and the flow validator
+// may use it, so pass the real identity only if a peer-specific flow policy is needed.
+// ctx bounds the connection attempt and the calls; management also caps each flow
+// call at 2s and the server key fetch at 5s. Every error is an *SSOFlowError.
 func GetSSOFlow(ctx context.Context, managementURL string, id *Identity, forceDevice, sessionExtend bool) (SSOFlow, error) {
 	if managementURL == "" {
 		return SSOFlow{}, ssoError(SSOErrInvalidArgument, errors.New("management URL is required"))
@@ -159,18 +164,22 @@ func pkceSSOFlow(f *mgmProto.PKCEAuthorizationFlow) (SSOFlow, error) {
 		DisablePromptLogin:    pc.GetDisablePromptLogin(),
 		LoginFlag:             pc.GetLoginFlag(),
 	}
-	for _, field := range []struct{ name, value string }{
-		{"Client ID", flow.ClientID},
-		{"Token Endpoint", flow.TokenEndpoint},
-		{"Authorization Auth Endpoint", flow.AuthorizationEndpoint},
-		{"PKCE Auth Scopes", flow.Scope},
-	} {
-		if field.value == "" {
-			return SSOFlow{}, emptyFieldError(field.name)
-		}
+	if err := requireFields(
+		flowField{"Client ID", flow.ClientID},
+		flowField{"Token Endpoint", flow.TokenEndpoint},
+		flowField{"Authorization Auth Endpoint", flow.AuthorizationEndpoint},
+		flowField{"PKCE Auth Scopes", flow.Scope},
+	); err != nil {
+		return SSOFlow{}, err
 	}
 	if len(flow.RedirectURLs) == 0 {
 		return SSOFlow{}, emptyFieldError("PKCE Redirect URLs")
+	}
+	if err := requireSecureEndpoints(
+		flowField{"Authorization Auth Endpoint", flow.AuthorizationEndpoint},
+		flowField{"Token Endpoint", flow.TokenEndpoint},
+	); err != nil {
+		return SSOFlow{}, err
 	}
 	return flow, nil
 }
@@ -195,23 +204,66 @@ func deviceSSOFlow(f *mgmProto.DeviceAuthorizationFlow) (SSOFlow, error) {
 	if flow.Scope == "" {
 		flow.Scope = "openid"
 	}
-	for _, field := range []struct{ name, value string }{
-		{"Audience", flow.Audience},
-		{"Client ID", flow.ClientID},
-		{"Token Endpoint", flow.TokenEndpoint},
-		{"Device Auth Endpoint", flow.DeviceAuthEndpoint},
-	} {
-		if field.value == "" {
-			return SSOFlow{}, emptyFieldError(field.name)
-		}
+	if err := requireFields(
+		flowField{"Audience", flow.Audience},
+		flowField{"Client ID", flow.ClientID},
+		flowField{"Token Endpoint", flow.TokenEndpoint},
+		flowField{"Device Auth Endpoint", flow.DeviceAuthEndpoint},
+	); err != nil {
+		return SSOFlow{}, err
+	}
+	if err := requireSecureEndpoints(
+		flowField{"Device Auth Endpoint", flow.DeviceAuthEndpoint},
+		flowField{"Token Endpoint", flow.TokenEndpoint},
+	); err != nil {
+		return SSOFlow{}, err
 	}
 	return flow, nil
+}
+
+type flowField struct{ name, value string }
+
+// requireFields mirrors validatePKCEConfig and validateDeviceAuthConfig in
+// client/internal/auth, which are unexported and also build the flow objects.
+func requireFields(fields ...flowField) error {
+	for _, f := range fields {
+		if f.value == "" {
+			return emptyFieldError(f.name)
+		}
+	}
+	return nil
 }
 
 func emptyFieldError(name string) error {
 	return ssoError(SSOErrInvalidConfig, fmt.Errorf(
 		"invalid provider configuration received from management: %s value is empty. Contact your NetBird administrator", name))
 }
+
+// requireSecureEndpoints rejects endpoints the browser would send credentials to over
+// plain HTTP. Only loopback hosts may use http, for local IdPs.
+func requireSecureEndpoints(fields ...flowField) error {
+	for _, f := range fields {
+		u, err := url.Parse(f.value)
+		if err != nil || u.Hostname() == "" || !(u.Scheme == "https" || (u.Scheme == "http" && isLoopbackHost(u.Hostname()))) {
+			return ssoError(SSOErrInvalidConfig, fmt.Errorf(
+				"invalid provider configuration received from management: %s must be an https URL. Contact your NetBird administrator", f.name))
+		}
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+// errMsgNoMgmtConnection is the text of the plain error the management client returns
+// when its connection is not ready (shared/management/client/grpc.go). The client
+// exports no sentinel or readiness check, so the text is all there is to match.
+const errMsgNoMgmtConnection = "no connection to management"
 
 func isNotConfigured(err error) bool {
 	s, ok := status.FromError(err)
@@ -222,7 +274,8 @@ func classifyFlowError(err error) error {
 	if isNotConfigured(err) {
 		return ssoError(SSOErrNotConfigured, fmt.Errorf("management has no SSO flow configured: %w", err))
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		strings.Contains(err.Error(), errMsgNoMgmtConnection) {
 		return ssoError(SSOErrUnreachable, err)
 	}
 	if s, ok := status.FromError(err); ok {

@@ -11,13 +11,17 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"google.golang.org/grpc/codes"
 
 	netbird "github.com/netbirdio/netbird/client/embed"
 )
 
 const (
-	identityVersion          = 1
-	ssoFlowTimeout           = 30 * time.Second
+	identityVersion = 1
+	// ssoFlowTimeout bounds the whole getSSOFlow call, including connecting.
+	ssoFlowTimeout = 30 * time.Second
+	// extendAuthSessionTimeout only bounds collecting system info; the management
+	// call has its own fixed timeout and is not cancelled by it.
 	extendAuthSessionTimeout = 30 * time.Second
 )
 
@@ -69,16 +73,19 @@ func createGenerateIdentityMethod() js.Func {
 	})
 }
 
-// createIdentityMethod returns client.identity(), the keys the client logs in with.
-// It returns null if the client has no config, which New never produces.
+// createIdentityMethod returns client.identity(): Promise<NetBirdIdentity>, the keys
+// the client logs in with. It must not block the JS event loop: Client.Identity takes
+// the client lock, which Start and Stop hold during network I/O.
 func createIdentityMethod(client *netbird.Client) js.Func {
 	return js.FuncOf(func(_ js.Value, _ []js.Value) any {
-		id, err := client.Identity()
-		if err != nil {
-			log.Errorf("export identity: %v", err)
-			return js.Null()
-		}
-		return identityToJS(id)
+		return createPromise(func(resolve, reject js.Value) {
+			id, err := client.Identity()
+			if err != nil {
+				reject.Invoke(js.ValueOf(err.Error()))
+				return
+			}
+			resolve.Invoke(identityToJS(id))
+		})
 	})
 }
 
@@ -97,8 +104,7 @@ type ssoFlowRequest struct {
 	sessionExtend bool
 }
 
-// parseSSOFlowRequest reads getSSOFlow({ managementURL, identity?, forceDevice?,
-// preferDevice?, sessionExtend? }). preferDevice is an alias of forceDevice.
+// parseSSOFlowRequest reads getSSOFlow({ managementURL, identity?, forceDevice?, sessionExtend? }).
 func parseSSOFlowRequest(args []js.Value) (ssoFlowRequest, error) {
 	var req ssoFlowRequest
 	if len(args) < 1 || args[0].Type() != js.TypeObject {
@@ -123,15 +129,14 @@ func parseSSOFlowRequest(args []js.Value) (ssoFlowRequest, error) {
 		dst  *bool
 	}{
 		{"forceDevice", &req.forceDevice},
-		{"preferDevice", &req.forceDevice},
 		{"sessionExtend", &req.sessionExtend},
 	} {
 		b, err := boolOption(opts, opt.name)
 		if err != nil {
 			return req, err
 		}
-		if b != nil && *b {
-			*opt.dst = true
+		if b != nil {
+			*opt.dst = *b
 		}
 	}
 	return req, nil
@@ -193,7 +198,7 @@ func createExtendAuthSessionMethod(client *netbird.Client) js.Func {
 		}
 		return createPromise(func(resolve, reject js.Value) {
 			if !validJWT {
-				reject.Invoke(rejection("InvalidArgument", "jwt parameter must be a string"))
+				reject.Invoke(rejection(codes.InvalidArgument.String(), "jwt parameter must be a string"))
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), extendAuthSessionTimeout)

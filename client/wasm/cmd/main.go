@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -115,6 +116,12 @@ func parseClientOptions(jsOptions js.Value) (netbird.Options, error) {
 		return options, err
 	}
 	options.LazyConnectionEnabled = lazyConnectionEnabled
+
+	// Without a URL the client would silently fall back to NetBird's cloud management
+	// and send the identity or JWT there.
+	if (options.Identity != nil || options.JWTToken != "") && options.ManagementURL == "" {
+		return options, errors.New("option managementURL is required with identity or jwtToken")
+	}
 
 	return options, nil
 }

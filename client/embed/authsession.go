@@ -13,6 +13,8 @@ import (
 // ExtendAuthSession sends a fresh SSO JWT to management to extend the peer's session
 // and returns the new deadline, or the zero time when the peer is not eligible.
 // The tunnel is left untouched. Errors carry management's gRPC status; see AuthSessionErrorInfo.
+// ctx only covers collecting system info: the management call itself runs on the
+// connection's own context under its fixed connect timeout, so cancelling ctx does not abort it.
 func (c *Client) ExtendAuthSession(ctx context.Context, jwtToken string) (time.Time, error) {
 	if jwtToken == "" {
 		return time.Time{}, status.Error(codes.InvalidArgument, "jwt token is required")
@@ -25,7 +27,16 @@ func (c *Client) ExtendAuthSession(ctx context.Context, jwtToken string) (time.T
 	if err != nil {
 		return time.Time{}, fmt.Errorf("extend auth session: %w", err)
 	}
-	return deadline, nil
+	return normalizeDeadline(deadline), nil
+}
+
+// normalizeDeadline maps the epoch, which management's explicit "no expiry" timestamp
+// decodes to, onto the zero time so callers see one "no deadline" value.
+func normalizeDeadline(deadline time.Time) time.Time {
+	if deadline.Unix() == 0 {
+		return time.Time{}
+	}
+	return deadline
 }
 
 // SessionDeadline returns the absolute SSO session deadline, or the zero time when

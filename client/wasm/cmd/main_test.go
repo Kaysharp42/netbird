@@ -102,11 +102,32 @@ func TestParseClientOptionsIdentity(t *testing.T) {
 	}
 }
 
+// A credential without a management URL would be sent to the built-in cloud default.
+func TestParseClientOptionsRequiresManagementURL(t *testing.T) {
+	obj, _ := identityObject(t)
+	for name, fields := range map[string]map[string]any{
+		"identity":       {"identity": obj},
+		"jwt":            {"jwtToken": "token"},
+		"identity empty": {"identity": obj, "managementURL": ""},
+	} {
+		if _, err := parseClientOptions(newJSObject(fields)); err == nil {
+			t.Errorf("%s without managementURL must be rejected", name)
+		}
+	}
+	// A setup key keeps its existing behavior.
+	if _, err := parseClientOptions(newJSObject(map[string]any{"setupKey": "key"})); err != nil {
+		t.Errorf("setupKey without managementURL should still parse: %v", err)
+	}
+	if _, err := parseClientOptions(newJSObject(map[string]any{"jwtToken": "token", "managementURL": "https://m"})); err != nil {
+		t.Errorf("jwt with managementURL should parse: %v", err)
+	}
+}
+
 func TestParseSSOFlowRequest(t *testing.T) {
 	obj, id := identityObject(t)
 
 	req, err := parseSSOFlowRequest([]js.Value{newJSObject(map[string]any{
-		"managementURL": "https://mgmt.example", "identity": obj, "preferDevice": true, "sessionExtend": true,
+		"managementURL": "https://mgmt.example", "identity": obj, "forceDevice": true, "sessionExtend": true,
 	})})
 	if err != nil {
 		t.Fatalf("parse request: %v", err)
@@ -115,14 +136,15 @@ func TestParseSSOFlowRequest(t *testing.T) {
 		t.Errorf("unexpected request: %+v", req)
 	}
 
-	req, err = parseSSOFlowRequest([]js.Value{newJSObject(map[string]any{"managementURL": "https://m", "forceDevice": true})})
-	if err != nil || !req.forceDevice || req.identity != nil {
-		t.Errorf("forceDevice alias: %+v, %v", req, err)
+	req, err = parseSSOFlowRequest([]js.Value{newJSObject(map[string]any{"managementURL": "https://m", "forceDevice": false})})
+	if err != nil || req.forceDevice || req.identity != nil {
+		t.Errorf("false must stay false: %+v, %v", req, err)
 	}
 
-	req, err = parseSSOFlowRequest([]js.Value{newJSObject(map[string]any{"managementURL": "https://m", "preferDevice": false})})
+	// The retired alias must not switch the flow.
+	req, err = parseSSOFlowRequest([]js.Value{newJSObject(map[string]any{"managementURL": "https://m", "preferDevice": true})})
 	if err != nil || req.forceDevice {
-		t.Errorf("false must stay false: %+v, %v", req, err)
+		t.Errorf("preferDevice must be ignored: %+v, %v", req, err)
 	}
 
 	for name, args := range map[string][]js.Value{
@@ -131,7 +153,7 @@ func TestParseSSOFlowRequest(t *testing.T) {
 		"no url":            {newJSObject(nil)},
 		"empty url":         {newJSObject(map[string]any{"managementURL": ""})},
 		"url not string":    {newJSObject(map[string]any{"managementURL": 5})},
-		"bad bool":          {newJSObject(map[string]any{"managementURL": "https://m", "preferDevice": "yes"})},
+		"bad bool":          {newJSObject(map[string]any{"managementURL": "https://m", "forceDevice": "yes"})},
 		"bad identity":      {newJSObject(map[string]any{"managementURL": "https://m", "identity": newJSObject(nil)})},
 		"bad sessionExtend": {newJSObject(map[string]any{"managementURL": "https://m", "sessionExtend": 1})},
 	} {
