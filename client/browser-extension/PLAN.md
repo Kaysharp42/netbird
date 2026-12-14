@@ -348,27 +348,24 @@ are available on this machine.
 
 ## Subagent model policy
 
-Every task is owned by one of four model tiers. References are the exact
-provider/model IDs used when spawning a subagent, with variant where specified:
+Use only these two models for all tasks, reviews, retries and follow-ups.
+Task owners below apply to future work, including fixes to completed tasks.
 
 | Tier | Model reference | Used for |
 | --- | --- | --- |
 | Simple code | `opencode-go/deepseek-v4.1-flash` (DeepSeek V4.1 Flash 1214, default variant) | Boilerplate, mechanical edits, fixtures, docs, tests with settled expectations |
-| Thinking and review | `anthropic/claude-opus-5-5#medium` (Claude Opus 5.5, medium) | Design decisions, threat models, plan changes, code and diff review, acceptance gates |
-| Complex code | `anthropic/claude-sonnet-5-5#high` (Claude Sonnet 5.5, high) | Multi-file features, OAuth modules, rewriting engine, build and permission wiring |
-| Very complex code | `openai/gpt-6.3-astra#medium` (GPT-6.3 Astra, medium) | Credential and identity core, Go/WASM streaming transport, sandboxed renderer messaging, stateful auth lifecycle |
+| Design, complex code and review | `openai/gpt-6.3-astra#medium` (GPT-6.3 Astra, medium) | Architecture, implementation, OAuth, Go/WASM, renderer, security reviews and milestone gates |
 
 Delegation rules:
 
 - A subagent is spawned with the `model` of its task's owner. The prompt carries
   the task ID, scope, file boundaries, acceptance criteria, and relevant
   constraints from this document.
-- Opus 5.5 medium reviews the design or diff before the milestone gate for
+- A separate Astra medium reviewer checks the design or diff before the milestone gate for
   every task touching credentials, tokens, permissions, sandbox messaging, or
-  Go auth code, even when it is not the task owner.
-- Escalate instead of pushing through: if an assignee finds complexity beyond
-  its tier (DeepSeek hits a protocol subtlety, Sonnet hits state-machine or
-  concurrency complexity), it stops and hands off to the next tier with notes.
+  Go auth code, including work implemented by Astra.
+- DeepSeek hands complex work to Astra with notes. If Astra is unavailable,
+  pause that task rather than switching to an unlisted model.
   Security-sensitive work is never downgraded to save cost.
 - Review findings are fixed by the task owner at the owner's tier, then
   confirmed by the reviewer.
@@ -391,7 +388,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     `wasm_exec.js`, with the recipe documented.
   - Deps: none.
 - **T0.2 Extension scaffold and bundler.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: MV3 `manifest.json` (portal, options, popup, service worker),
     TypeScript + Vite/esbuild build that bundles the WASM output and
     `wasm_exec.js`, CSP with `wasm-unsafe-eval`, dev and prod builds.
@@ -399,7 +396,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     blank portal page opens in Edge without CSP errors.
   - Deps: T0.1.
 - **T0.3 Management URL setup page.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: https-only URL validation and normalization, device name field,
     `chrome.storage.local` persistence, explicit reset on URL change, and
     `chrome.permissions.request()` for the management origin from the page
@@ -408,7 +405,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     and the permission prompt shows the expected origin.
   - Deps: T0.2.
 - **T0.4 Portal WASM runtime and bridge skeleton.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: load `wasm_exec.js` and `netbird.wasm` in the portal tab, construct
     `NetBirdClient` with stored options, typed promise/message bridge, clean
     stop on tab close.
@@ -416,7 +413,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     the bridge handles errors instead of hanging.
   - Deps: T0.2.
 - **T0.5 Connectivity smoke test.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: connect with a setup key or pasted JWT against a test management
     server, show connection status, call `proxyRequest` for one URL and render
     the response. Diagnose host permission, relay, and netstack DNS issues.
@@ -433,7 +430,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     real hostnames.
   - Deps: none (can run in parallel with T0.2 to T0.5).
 - **T0.7 Threat model and privilege boundary review.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: review the extension architecture before M2: extension page versus
     sandboxed renderer, message validation, storage of keys and tokens,
     permission minimization, no site code in privileged context.
@@ -441,7 +438,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     exists and M0 code is checked against it.
   - Deps: T0.2, T0.4.
 - **T0.8 M0 gate review.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: review M0 diffs and smoke test evidence, confirm M0 acceptance, list
     carry-over issues for M1.
   - Done when: M0 signed off or blocking findings filed with owners.
@@ -450,7 +447,7 @@ means, and dependencies. Task IDs are grouped by milestone.
 ### M1: SSO and stable peer identity
 
 - **T1.1 Identity and credential API design.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: design the split between auth credential (JWT or setup key) and
     persisted peer identity (WireGuard key, SSH key) for `client/embed`,
     including export/import shape and stable peer semantics; decide unchanged
@@ -467,7 +464,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     stability through real config state.
   - Deps: T1.1.
 - **T1.3 WASM `getSSOFlow` export.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: add JS API that takes management URL and identity key, retrieves
     `GetPKCEAuthorizationFlow` with `GetDeviceAuthorizationFlow` fallback,
     returns JSON without any client secret, and maps not-configured/network
@@ -476,7 +473,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     test management server and a secret-bearing config is rejected.
   - Deps: T1.1 (for identity input), T0.5.
 - **T1.4 WASM `extendAuthSession` and session deadline.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: expose `embed.Client` method over `ExtendAuthSession`, add JS call
     taking fresh JWT, surface session expiry deadline through status or a
     dedicated call.
@@ -484,14 +481,14 @@ means, and dependencies. Task IDs are grouped by milestone.
     tunnel and a rejected JWT returns a structured error.
   - Deps: T1.2.
 - **T1.5 Go auth changes review.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: review T1.2 to T1.4 for credential confusion, secret exposure, state
     leaks, missing tests, and AGENTS.md conventions.
   - Done when: findings fixed by owners and confirmed; Go tests, `go fmt`, and
     lint pass on touched packages.
   - Deps: T1.2, T1.3, T1.4.
 - **T1.6 PKCE flow module.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: state/verifier/challenge generation, authorize URL per provider
     config (audience, scope, prompt policy, login hint), S256, `state`
     verification, code exchange via fetch with `redirect_uri`
@@ -509,7 +506,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     completion.
   - Deps: T1.3.
 - **T1.8 Sign-in orchestration and identity storage.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: sign-in page flow (getSSOFlow, choose PKCE or device, forced device
     option, errors, progress), generate and persist identity, start
     `NetBirdClient` with JWT and identity, show connected status.
@@ -534,7 +531,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     flow, MFA prompt, and error cases.
   - Deps: T1.6, T1.7.
 - **T1.11 M1 security and gate review.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: review token storage, logging, logout, permission scope, OAuth
     validation, and Go auth diffs; verify M1 acceptance criteria.
   - Done when: M1 signed off or blocking findings fixed and rechecked.
@@ -543,7 +540,7 @@ means, and dependencies. Task IDs are grouped by milestone.
 ### M2: Portal browsing MVP for a target app
 
 - **T2.1 Portal request protocol design.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: spec the JS/Go request protocol for streaming binary responses:
     request IDs, headers with multiple values, body types, chunk framing,
     abort, timeouts, SSE/WebSocket separation, error shape, message validation
@@ -560,7 +557,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     without full buffering and abort releases resources.
   - Deps: T2.1.
 - **T2.3 HTML and CSS rewriting engine.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: rewrite base URL, anchors, forms, `src`, `srcset`, styles, CSS
     `url()` and `@import`, meta refresh, strip site CSP meta and headers,
     encode original URLs for the portal router; thorough unit tests with
@@ -578,7 +575,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     navigations stay in the portal, and malformed messages are rejected.
   - Deps: T2.2, T2.3, T0.7.
 - **T2.5 Portal request layer, cookies, and redirects.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: wire portal to the Go streaming API, per-site cookie jar with
     attributes, redirect handling, auth headers, caching headers policy,
     request cancellation on navigation, downloads to blob URLs.
@@ -586,7 +583,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     without leaking tunneled URLs, and navigation cancels stale requests.
   - Deps: T2.2, T2.3.
 - **T2.6 WebSocket shim over `dialWebSocket`.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: bridge sandbox `WebSocket` to the WASM `dialWebSocket` interface,
     text and binary frames, close codes, error propagation, cleanup.
   - Done when: fixture echo server round-trips text and binary messages and
@@ -607,7 +604,7 @@ means, and dependencies. Task IDs are grouped by milestone.
   - Done when: fixture covers every M2 feature and runs from the test harness.
   - Deps: T0.6.
 - **T2.9 M2 security review.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: audit sandbox escapes, message validation, URL handling, CSP
     stripping risks, cookie isolation, secret leakage in errors/logs,
     download handling.
@@ -625,7 +622,7 @@ means, and dependencies. Task IDs are grouped by milestone.
 ### M3: Hardening, packaging, tests
 
 - **T3.1 Permissions audit and managed policy prefill.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: audit manifest and optional host permissions, remove unneeded
     capabilities, add `chrome.storage.managed` support to prefill and lock
     the management URL when policy exists.
@@ -633,7 +630,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     minimal and justified, and managed prefill works with a test policy file.
   - Deps: T2.4.
 - **T3.2 Storage protection for keys and tokens.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: implement the storage decision from T0.7/T1.11, strict separation
     of session and local storage, wipe routines, no secrets in logs or crash
     reports, optional passphrase wrapping if approved.
@@ -641,7 +638,7 @@ means, and dependencies. Task IDs are grouped by milestone.
     leaves no recoverable secrets.
   - Deps: T1.11, T2.9.
 - **T3.3 Test suite and CI build script.**
-  - Owner: sonnet 5.5 high (`anthropic/claude-sonnet-5-5#high`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: consolidate unit tests (rewriting, cookies, OAuth helpers, request
     bridge), extension build plus WASM build script, lint and typecheck
     commands.
@@ -656,14 +653,14 @@ means, and dependencies. Task IDs are grouped by milestone.
     text fields are drafted.
   - Deps: T3.1.
 - **T3.5 Upstream contribution split.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: decide which Go changes go upstream, draft the discussion/issue
     required by `AGENTS.md`, split Go changes into small independent PRs.
   - Done when: a discussion draft and PR split list exist; no upstream PR is
     opened before user approval.
   - Deps: T1.5, T2.2.
 - **T3.6 Final review against plan and conventions.**
-  - Owner: opus 5.5 medium (`anthropic/claude-opus-5-5#medium`).
+  - Owner: GPT-6.3 Astra medium (`openai/gpt-6.3-astra#medium`).
   - Work: full diff review, verify AGENTS.md conventions on touched Go code
     (`go fmt`, lint, tests), check milestone acceptance, unresolved risks,
     and open questions in this plan.
