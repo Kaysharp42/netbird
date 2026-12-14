@@ -47,7 +47,7 @@ func TestInvalidIdentity(t *testing.T) {
 				bad.SSHKey = tc.value
 			}
 			_, err := New(Options{Identity: &bad, JWTToken: "secret-token"})
-			require.ErrorContains(t, err, "invalid identity: "+tc.field+":")
+			require.ErrorContains(t, err, "invalid identity: "+tc.field+":", "validation must identify the invalid field")
 			for _, secret := range []string{bad.WireGuardKey, bad.AuthKey, bad.SSHKey, "secret-token"} {
 				if secret != "" {
 					assert.NotContains(t, err.Error(), secret, "validation must redact credentials")
@@ -61,21 +61,27 @@ func TestIdentityCredentials(t *testing.T) {
 	id, err := GenerateIdentity()
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "config.json")
+	const (
+		missing  = "one of SetupKey, JWTToken, PrivateKey, or Identity must be provided"
+		conflict = "identity cannot be combined with PrivateKey or ConfigPath"
+		multiple = "only one of SetupKey, JWTToken, or PrivateKey can be specified"
+	)
 	for _, tc := range []struct {
-		name string
-		opts Options
+		name    string
+		opts    Options
+		wantErr string
 	}{
-		{"empty", Options{}},
-		{"identity and path", Options{Identity: &id, ConfigPath: path}},
-		{"identity and private key", Options{Identity: &id, PrivateKey: id.WireGuardKey}},
-		{"two credentials", Options{SetupKey: "setup", JWTToken: "jwt"}},
-		{"identity and two credentials", Options{Identity: &id, SetupKey: "setup", JWTToken: "jwt"}},
-		{"private key and jwt", Options{PrivateKey: id.WireGuardKey, JWTToken: "jwt"}},
-		{"private key and setup", Options{PrivateKey: id.WireGuardKey, SetupKey: "setup"}},
+		{"empty", Options{}, missing},
+		{"identity and path", Options{Identity: &id, ConfigPath: path}, conflict},
+		{"identity and private key", Options{Identity: &id, PrivateKey: id.WireGuardKey}, conflict},
+		{"two credentials", Options{SetupKey: "setup", JWTToken: "jwt"}, multiple},
+		{"identity and two credentials", Options{Identity: &id, SetupKey: "setup", JWTToken: "jwt"}, multiple},
+		{"private key and jwt", Options{PrivateKey: id.WireGuardKey, JWTToken: "jwt"}, multiple},
+		{"private key and setup", Options{PrivateKey: id.WireGuardKey, SetupKey: "setup"}, multiple},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := New(tc.opts)
-			assert.Error(t, err)
+			assert.ErrorContains(t, err, tc.wantErr, "New must report the violated credential rule")
 		})
 	}
 	assert.NoFileExists(t, path, "rejected config must not be written")

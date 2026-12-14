@@ -158,14 +158,14 @@ func (opts *Options) validateCredentials() error {
 	}
 
 	if credentialsProvided == 0 && opts.Identity == nil {
-		return fmt.Errorf("one of SetupKey, JWTToken, or PrivateKey must be provided")
+		return fmt.Errorf("one of SetupKey, JWTToken, PrivateKey, or Identity must be provided")
 	}
 	if credentialsProvided > 1 {
 		return fmt.Errorf("only one of SetupKey, JWTToken, or PrivateKey can be specified")
 	}
 	if opts.Identity != nil {
 		if opts.PrivateKey != "" || opts.ConfigPath != "" {
-			return errors.New("Identity cannot be combined with PrivateKey or ConfigPath")
+			return errors.New("identity cannot be combined with PrivateKey or ConfigPath")
 		}
 		if err := opts.Identity.Validate(); err != nil {
 			return fmt.Errorf("invalid identity: %w", err)
