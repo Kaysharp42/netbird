@@ -3,7 +3,8 @@
 // (client_id, scope, optional audience, never a client secret), polling grant
 // type, token selection and audience check. Polling follows RFC 8628 3.5:
 // wait `interval` (default 5 s) before each poll, `slow_down` adds 5 s, and
-// polling stops at `expires_in` or when the caller aborts (TM-35).
+// polling stops at `expires_in` (capped at 30 min) or when the caller aborts
+// (TM-35).
 //
 //   const result = await runDeviceFlow(flow, {
 //     onCode: ({ userCode, expiresAt }) => showCode(userCode),
@@ -39,9 +40,7 @@ export type DeviceFlow = Pick<
 /** RFC 8628 3.4. */
 const DEVICE_CODE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
 const DEFAULT_INTERVAL_SECONDS = 5
-const MAX_INTERVAL_SECONDS = 60
 const SLOW_DOWN_INCREMENT_MS = 5_000
-const MAX_INTERVAL_MS = MAX_INTERVAL_SECONDS * 1000
 const MAX_EXPIRES_IN_SECONDS = 30 * 60
 const REQUEST_TIMEOUT_MS = 30_000
 const MAX_TOKEN_BODY_CHARS = 64 * 1024
@@ -163,6 +162,12 @@ function parseExpiresIn(v: unknown): number | undefined {
   return n !== undefined && n >= 0 ? n : undefined
 }
 
+/** Seconds to milliseconds without overflowing; waits are still bounded by the code lifetime. */
+function secondsToMs(seconds: number): number {
+  const ms = seconds * 1000
+  return Number.isFinite(ms) ? Math.min(ms, Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER
+}
+
 async function readJson(res: Response): Promise<Record<string, unknown> | undefined> {
   let text: string
   try {
@@ -257,7 +262,7 @@ function parseDeviceAuthResponse(json: Record<string, unknown>): DeviceAuthoriza
     if (parsed === undefined) {
       throw new OAuthError('auth_flow_failed', 'device authorization response has an invalid polling interval')
     }
-    interval = Math.min(parsed, MAX_INTERVAL_SECONDS)
+    interval = parsed
   }
 
   const verificationUri = assertHttpsEndpoint(verificationUriRaw, 'verification URI').toString()
@@ -355,7 +360,7 @@ export async function runDeviceFlow(flow: DeviceFlow, opts: DeviceOptions): Prom
   const auth = parseDeviceAuthResponse(json)
   const secrets = [auth.deviceCode]
 
-  const expiresAt = clock() + auth.expiresIn * 1000
+  const expiresAt = clock() + secondsToMs(auth.expiresIn)
   opts.onCode({
     userCode: auth.userCode,
     verificationUri: auth.verificationUri,
@@ -373,7 +378,7 @@ export async function runDeviceFlow(flow: DeviceFlow, opts: DeviceOptions): Prom
     }
   }
 
-  let intervalMs = auth.interval * 1000
+  let intervalMs = secondsToMs(auth.interval)
   for (;;) {
     throwIfAborted(opts.signal)
     const remaining = expiresAt - clock()
@@ -385,7 +390,7 @@ export async function runDeviceFlow(flow: DeviceFlow, opts: DeviceOptions): Prom
     const outcome = await pollToken(flow, token, auth.deviceCode, opts, secrets)
     if (outcome.kind === 'pending') continue
     if (outcome.kind === 'slow_down') {
-      intervalMs = Math.min(intervalMs + SLOW_DOWN_INCREMENT_MS, MAX_INTERVAL_MS)
+      intervalMs = Math.min(intervalMs + SLOW_DOWN_INCREMENT_MS, Number.MAX_SAFE_INTEGER)
       continue
     }
 

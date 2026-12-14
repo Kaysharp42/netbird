@@ -194,6 +194,20 @@ test('slow_down increases the polling interval by 5 seconds and interval default
   assert.deepEqual(d.sleeps, [5000])
 })
 
+test('server interval above 60 seconds is honored, and each slow_down adds 5 seconds past 60', async () => {
+  const single = harness(deviceResponse({ expires_in: 900, interval: 90 }), [tokenSuccess()])
+  assert.equal((await runDeviceFlow(flow(), single.opts)).subject, 'user-1')
+  assert.deepEqual(single.sleeps, [90_000])
+
+  const repeated = harness(deviceResponse({ expires_in: 900, interval: 60 }), [
+    json({ error: 'slow_down' }, 400),
+    json({ error: 'slow_down' }, 400),
+    tokenSuccess(),
+  ])
+  assert.equal((await runDeviceFlow(flow(), repeated.opts)).subject, 'user-1')
+  assert.deepEqual(repeated.sleeps, [60_000, 65_000, 70_000])
+})
+
 test('expired_token from the IdP and local expires_in both stop polling', async () => {
   const h = harness(deviceResponse(), [
     json({ error: 'authorization_pending' }, 400),
@@ -203,11 +217,16 @@ test('expired_token from the IdP and local expires_in both stop polling', async 
   assert.equal(e.code, 'expired_token')
   assert.ok(!e.message.includes(DEVICE_CODE))
 
-  const local = harness(deviceResponse({ expires_in: 3, interval: 5 }), [tokenSuccess()])
-  const le = await failure(runDeviceFlow(flow(), local.opts))
-  assert.equal(le.code, 'expired_token')
-  assert.deepEqual(local.sleeps, [3000])
-  assert.equal(local.calls.length, 1, 'no token poll after the code expired')
+  for (const { expiresIn, interval, sleep } of [
+    { expiresIn: 3, interval: 5, sleep: 3000 },
+    { expiresIn: 5, interval: 5, sleep: 5000 },
+  ]) {
+    const local = harness(deviceResponse({ expires_in: expiresIn, interval }), [tokenSuccess()])
+    const le = await failure(runDeviceFlow(flow(), local.opts))
+    assert.equal(le.code, 'expired_token')
+    assert.deepEqual(local.sleeps, [sleep])
+    assert.equal(local.calls.length, 1, 'no token poll at or after the code expired')
+  }
 })
 
 test('access_denied and authorization_declined stop the flow without leaking the device code', async () => {
@@ -222,13 +241,17 @@ test('access_denied and authorization_declined stop the flow without leaking the
   }
 })
 
-test('polling interval and code lifetime are capped after slow_down and huge fields', async () => {
-  const h = harness(deviceResponse({ interval: 1e9, expires_in: 1e12 }), [
-    json({ error: 'slow_down' }, 400),
-    tokenSuccess(),
-  ])
+test('code lifetime is capped and huge values cannot overflow or poll at expiry', async () => {
+  let h = harness(deviceResponse({ interval: 2, expires_in: 1e12 }), [tokenSuccess()])
   assert.equal((await runDeviceFlow(flow(), h.opts)).subject, 'user-1')
-  assert.deepEqual(h.sleeps, [60_000, 60_000])
+  assert.equal(h.codes[0]!.expiresAt, NOW_MS + 1_800_000)
+  assert.deepEqual(h.sleeps, [2000])
+
+  h = harness(deviceResponse({ interval: 1e308, expires_in: 1e12 }), [tokenSuccess()])
+  const e = await failure(runDeviceFlow(flow(), h.opts))
+  assert.equal(e.code, 'expired_token')
+  assert.deepEqual(h.sleeps, [1_800_000])
+  assert.equal(h.calls.length, 1, 'no token request at or after expiry')
   assert.equal(h.codes[0]!.expiresAt, NOW_MS + 1_800_000)
 })
 
