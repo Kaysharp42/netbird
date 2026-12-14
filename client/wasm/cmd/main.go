@@ -141,8 +141,9 @@ func boolOption(jsOptions js.Value, name string) (*bool, error) {
 }
 
 // createStartMethod creates the start method for the client
-func createStartMethod(client *netbird.Client) js.Func {
+func createStartMethod(client *netbird.Client, beginStart func() func()) js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
+		started := beginStart()
 		return createPromise(func(resolve, reject js.Value) {
 			ctx, cancel := context.WithTimeout(context.Background(), clientStartTimeout)
 			defer cancel()
@@ -152,14 +153,16 @@ func createStartMethod(client *netbird.Client) js.Func {
 				return
 			}
 
+			started()
 			resolve.Invoke(js.ValueOf(true))
 		})
 	})
 }
 
 // createStopMethod creates the stop method for the client
-func createStopMethod(client *netbird.Client) js.Func {
+func createStopMethod(client *netbird.Client, stopStreams func()) js.Func {
 	return js.FuncOf(func(this js.Value, args []js.Value) any {
+		stopStreams()
 		return createPromise(func(resolve, reject js.Value) {
 			ctx, cancel := context.WithTimeout(context.Background(), clientStopTimeout)
 			defer cancel()
@@ -875,8 +878,9 @@ func createDetectSSHServerMethod(client *netbird.Client) js.Func {
 func createClientObject(client *netbird.Client) js.Value {
 	obj := make(map[string]interface{})
 
-	obj["start"] = createStartMethod(client)
-	obj["stop"] = createStopMethod(client)
+	startStreams, stopStreams := http.Attach(obj, client)
+	obj["start"] = createStartMethod(client, startStreams)
+	obj["stop"] = createStopMethod(client, stopStreams)
 	obj["ping"] = createPingMethod(client)
 	obj["pingtcp"] = createPingTCPMethod(client)
 	obj["detectSSHServerType"] = createDetectSSHServerMethod(client)

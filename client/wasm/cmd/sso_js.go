@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	netbird "github.com/netbirdio/netbird/client/embed"
+	"github.com/netbirdio/netbird/client/wasm/internal/http"
 )
 
 const (
@@ -168,6 +169,7 @@ func createGetSSOFlowMethod() js.Func {
 				reject.Invoke(ssoFlowRejection(err))
 				return
 			}
+			http.RememberSSO(req.managementURL, flow)
 			raw, err := json.Marshal(flow)
 			if err != nil {
 				reject.Invoke(rejection(string(netbird.SSOErrManagement), err.Error()))
