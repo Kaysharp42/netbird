@@ -4,9 +4,48 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NetBird Portal setup</title>
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; margin: 0; }
+    main { max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+    label { display: block; font-weight: 600; margin-top: 1rem; }
+    input { box-sizing: border-box; width: 100%; padding: 0.4rem; font: inherit; }
+    .hint { margin: 0.2rem 0 0; color: #555; font-size: 0.9em; }
+    .error { color: #b00020; }
+    button { font: inherit; padding: 0.4rem 1rem; margin-top: 1rem; }
+    dialog { max-width: 28rem; }
+  </style>
 </head>
 <body>
-  <main id="app">Setup</main>
+  <main>
+    <h1>NetBird Portal setup</h1>
+    <section aria-labelledby="current-heading">
+      <h2 id="current-heading">Current settings</h2>
+      <p id="current">Loading…</p>
+      <p id="permission"></p>
+    </section>
+    <form id="form" novalidate>
+      <label for="management-url">Management URL</label>
+      <input id="management-url" type="url" autocomplete="off" spellcheck="false"
+        placeholder="https://netbird.example.com" aria-describedby="management-url-hint">
+      <p id="management-url-hint" class="hint">The value you pass to <code>netbird up --management-url</code>. https only, no path.</p>
+
+      <label for="device-name">Device name</label>
+      <input id="device-name" type="text" autocomplete="off" maxlength="64"
+        aria-describedby="device-name-hint">
+      <p id="device-name-hint" class="hint">How this browser profile appears in the NetBird dashboard (up to 64 characters).</p>
+
+      <button id="save" type="submit">Save</button>
+      <p id="error" class="error" role="alert"></p>
+      <p id="status" role="status"></p>
+    </form>
+
+    <dialog id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-text">
+      <h2 id="reset-title">Change management URL?</h2>
+      <p id="reset-text">Changing the management URL signs this profile out and deletes its saved NetBird device identity, so the next sign-in registers a new device on the new server. Access to the old server is also revoked.</p>
+      <button id="reset-cancel" type="button">Cancel</button>
+      <button id="reset-confirm" type="button">Reset and save</button>
+    </dialog>
+  </main>
   <script type="module" src="options.js"></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Bundles the extension into dist/. Usage: node scripts/build.mjs [--watch] [--wasm-if-missing]
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
@@ -19,8 +19,13 @@ if (process.argv.includes('--wasm-if-missing') && !existsSync(join(wasmDir, 'net
   execFileSync(process.execPath, [join(here, 'build-wasm.mjs')], { stdio: 'inherit' })
 }
 
+// Plain http management URLs (a local test server) are allowed in dev builds only.
+const dev = watch || process.argv.includes('--dev')
+
 function copyStatic() {
-  cpSync(join(root, 'manifest.json'), join(dist, 'manifest.json'))
+  const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'))
+  if (dev) manifest.optional_host_permissions = [...manifest.optional_host_permissions, 'http://*/*']
+  writeFileSync(join(dist, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
   for (const name of entries) {
     const html = join(src, name, `${name}.html`)
     if (existsSync(html)) cpSync(html, join(dist, `${name}.html`))
@@ -42,6 +47,7 @@ const options = {
   bundle: true,
   format: 'esm',
   target: 'chrome110',
+  define: { __DEV__: String(dev) },
   sourcemap: watch ? 'inline' : false,
   minify: !watch,
   logLevel: 'info',
