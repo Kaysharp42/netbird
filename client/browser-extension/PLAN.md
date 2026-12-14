@@ -170,6 +170,38 @@ Proposed flow, reusing the same provider config the desktop client uses:
 6. Sign out clears stored tokens and identity and stops the client. A reset
    action deletes the peer identity so the next sign-in enrolls a fresh device.
 
+### Setup flow and management URL
+
+The extension has no default management URL and never ships the organization's
+URL. On first run the setup page asks for it, the same value passed to
+`netbird up --management-url`:
+
+1. Management URL field (for example `https://netbird.<company>.com`).
+   Required, `https` only (plain `http` allowed only in local dev builds),
+   validated by URL parsing, trailing slash stripped. Saved in
+   `chrome.storage.local` together with the device name (default
+   `NetBird Edge Extension`, editable). Nothing else is asked at this step.
+2. On save, request optional host permissions for the management origin. The
+   WASM client reaches management over WebSocket gRPC on that host
+   (`client/grpc/dialer_js.go`, `/management` and `/signal`), and the portal
+   needs browser `fetch` for the IdP token and device endpoints. Because the
+   hostname is private, the manifest cannot list it up front: use
+   `chrome.permissions.request()` from the options/portal page user gesture.
+   Relay URLs arrive later in the management sync response and are requested
+   the same way when first seen. IdP origins returned by `getSSOFlow`
+   (`login.microsoftonline.com` and friends) are requested too, or listed in
+   `host_permissions` if fixed.
+3. After saving, "Continue" generates the peer identity (WireGuard and SSH
+   keys) if absent and calls `getSSOFlow` for that URL. Unreachable host, TLS
+   failure, or missing SSO provider are surfaced as clear errors; success moves
+   to the SSO step (PKCE or device code).
+4. Editing the management URL later is an explicit reset: stop the client and
+   clear tokens and peer identity, so a peer enrolled on one management server
+   is never reused against another.
+5. Optional managed prefill (M3): Edge extension policy can supply the
+   management URL (and lock it read-only) through `chrome.storage.managed` once
+   the extension ID is fixed. Not needed for MVP.
+
 ### Microsoft Entra ID
 
 The organization signs in with Microsoft, so Entra ID is the expected IdP. The
@@ -271,8 +303,9 @@ are available on this machine.
 ### M0: Extension shell and WASM smoke test
 
 - Scaffold MV3 extension, WASM build wired into bundle.
-- Portal tab loads WASM, creates `NetBirdClient`, connects with a setup key or
-  a pasted JWT, shows status from `status()`.
+- Setup form takes the management URL and stores it; portal tab loads WASM,
+  creates `NetBirdClient` with that `managementURL`, connects with a setup key
+  or a pasted JWT, shows status from `status()`.
 - Fetch one small internal HTTP URL through `proxyRequest` and display it.
 - Proves: CSP/WASM loading, host permissions for management/signal/relay,
   relay-only connectivity from an extension origin, DNS behavior, basic tab
@@ -285,9 +318,11 @@ are available on this machine.
 - Extension: sign-in page, PKCE via `launchWebAuthFlow`, device flow fallback,
   token exchange, refresh and session extension, sign-out, configurable
   management URL and device name.
-- Acceptance: fresh Edge profile with no NetBird client, SSO sign-in through
-  the IdP, peer appears in dashboard under the extension device name, status
-  connected, reload keeps the same peer, expiry path prompts and extends.
+- Acceptance: fresh Edge profile with no NetBird client, user enters the
+  management URL, signs in through Entra SSO, peer appears in the dashboard
+  under the extension device name, status connected, reload keeps the same
+  peer, expiry path prompts and extends, changing the management URL resets
+  the peer.
 
 ### M2: Portal browsing MVP for a target app
 
@@ -320,7 +355,9 @@ are available on this machine.
    The extension discovers the rest from management at runtime. M0/M1 do not
    block on this: both flows are implemented and the runtime picks what
    management returns; the smoke test can use whichever flow the account
-   already supports.
+   already supports. The management URL is entered by the user during setup
+   (same value as `netbird up --management-url`), so the code needs neither the
+   private hostname nor a built-in default.
 2. **First target site or app (not shared).** The internal domain is private
    and stays out of the repository, configs, fixtures, and tests. The portal is
    domain-agnostic: any hostname typed in the address bar resolves through
