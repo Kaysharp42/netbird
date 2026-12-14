@@ -6,9 +6,10 @@ import {
   validateDeviceName,
   type SavePlan,
 } from '../shared/settings.ts'
-import { getLocal, IDENTITY_KEYS, removeLocal, setLocal, StorageKey } from '../shared/storage.ts'
+import { getLocal, resetCredentials, revokeOtherOrigins, setLocal, StorageKey, withStorageLock } from '../shared/storage.ts'
 
 interface Pending {
+  previousURL: string | undefined
   managementURL: string
   deviceName: string
   pattern: string
@@ -92,25 +93,22 @@ async function commit(next: Pending): Promise<void> {
       showError('Permission to reach the management server was denied, so nothing was saved.', urlInput)
       return
     }
-    if (next.plan.reset) await removeLocal(IDENTITY_KEYS)
-    await setLocal({
-      [StorageKey.managementURL]: next.managementURL,
-      [StorageKey.deviceName]: next.deviceName,
+    const staleRevoked = await withStorageLock(async () => {
+      const current = await getLocal(StorageKey.managementURL)
+      if (current !== next.previousURL) throw new Error('Settings changed')
+      if (next.plan.reset) await resetCredentials()
+      await setLocal({
+        [StorageKey.managementURL]: next.managementURL,
+        [StorageKey.deviceName]: next.deviceName,
+      })
+      return !next.plan.reset || revokeOtherOrigins(next.pattern).catch(() => false)
     })
     savedURL = next.managementURL
     savedName = next.deviceName
-    let staleRevoked = true
-    if (next.plan.staleOrigin) {
-      try {
-        staleRevoked = await chrome.permissions.remove({ origins: [next.plan.staleOrigin] })
-      } catch {
-        staleRevoked = false
-      }
-    }
     clearMessages()
     statusBox.textContent = staleRevoked
       ? 'Saved.'
-      : 'Saved, but access to the previous server could not be revoked. Remove it in the extension permissions.'
+      : 'Saved, but previous host permissions could not be revoked. Remove them in the extension permissions.'
     await render()
   } catch {
     showError('Saving failed. Try again.')
@@ -132,6 +130,7 @@ function onSubmit(event: SubmitEvent): void {
   if (!pattern) return showError('The management URL needs a valid host name.', urlInput)
 
   const next: Pending = {
+    previousURL: savedURL,
     managementURL: url.value,
     deviceName: name.value,
     pattern,

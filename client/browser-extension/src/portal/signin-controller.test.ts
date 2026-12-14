@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import type { GetSSOFlowOptions, NetBirdIdentity, SSOFlow } from '../shared/netbird-types.ts'
 import type { DeviceCodeInfo } from '../shared/oauth/device.ts'
 import { OAuthError } from '../shared/oauth/token.ts'
@@ -10,6 +10,7 @@ import type { ConnectConfig, Result } from './netbird-client.ts'
 import { SignInController, type AuthResult, type SessionInfo } from './signin-controller.ts'
 import type { SignInState } from './signin.ts'
 import { memoryStore } from './testing.ts'
+import { SessionStore } from './session-store.ts'
 
 const MGMT = 'https://mgmt.example'
 const JWT = 'JWT-SECRET-VALUE-0123'
@@ -38,13 +39,22 @@ const deviceFlow: SSOFlow = { ...pkceFlow, kind: 'device', authorizationEndpoint
 const auth: AuthResult = { jwt: JWT, refreshToken: REFRESH, expiresIn: 3600, email: 'a@example.test', subject: 'sub-1' }
 const ok: Result<void> = { ok: true, value: undefined }
 
-function harness(initial: Record<string, unknown> = {}, allowHttp = false) {
+function harness(initial: Record<string, unknown> = {}, allowHttp = false, lifecycle = false) {
   const events: string[] = []
   const mem = memoryStore(initial, events)
+  const session = memoryStore()
+  const sessions = new SessionStore(mem.store, session.store, (work) => work(), async (keep) => {
+    events.push(`revoke except ${keep}`)
+    return true
+  })
   const states: SignInState[] = []
   const h = {
     events,
     mem,
+    session,
+    sessionsStore: sessions,
+    deadline: null as string | null,
+    extend: async (_jwt: string): Promise<{ deadline: string | null }> => ({ deadline: null }),
     states,
     connects: [] as ConnectConfig[],
     ssoCalls: [] as GetSSOFlowOptions[],
@@ -59,6 +69,7 @@ function harness(initial: Record<string, unknown> = {}, allowHttp = false) {
     contains: async (_o: string[]) => true,
     request: async (_o: string[]) => true,
     connectResult: ok,
+    sessionHook: (s: SessionInfo) => void h.sessions.push(s),
     controller: undefined as unknown as SignInController,
     state: (): SignInState => h.controller.state,
   }
@@ -80,12 +91,230 @@ function harness(initial: Record<string, unknown> = {}, allowHttp = false) {
     allowHttp,
     redirectUri: 'https://abcdef.chromiumapp.org/',
     onState: (s) => states.push(s),
-    onSession: (s) => void h.sessions.push(s),
+    onSession: (s) => h.sessionHook(s),
+    sessions: lifecycle ? {
+      store: sessions,
+      client: { sessionDeadline: () => h.deadline, extendAuthSession: (jwt) => h.extend(jwt) },
+    } : undefined,
   })
   return h
 }
 
 const stored = (over: Partial<StoredIdentity> = {}): StoredIdentity => ({ v: 1, managementURL: MGMT, subject: 'sub-1', kind: 'access', identity: identity('A'), ...over })
+
+test('a session hook failure disconnects and surfaces a safe error', async () => {
+  const h = harness()
+  h.sessionHook = () => { throw new Error(REFRESH) }
+  await h.controller.setConfig(config())
+  await h.controller.beginSignIn()
+  assert.equal(h.disconnects, 1)
+  const state = h.state()
+  assert.match(state.kind === 'ready' ? state.notice ?? '' : '', /Could not save your session/)
+  assert.ok(!JSON.stringify(h.states).includes(REFRESH))
+})
+
+const minute = 60_000
+const at = (min: number) => new Date(min * minute).toISOString()
+const flush = () => new Promise((resolve) => setImmediate(resolve))
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+const token = (sub = auth.subject, aud = 'aud') => `header.${Buffer.from(JSON.stringify({ sub, aud })).toString('base64url')}.signature`
+const response = (sub?: string) => Response.json({ access_token: token(sub), refresh_token: 'rotated' })
+
+async function connected(t: TestContext, refresh = true) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
+  const h = harness({ managementURL: MGMT }, false, true)
+  h.deadline = at(20)
+  if (!refresh) h.runPkce = async () => ({ ...auth, refreshToken: undefined })
+  await h.controller.setConfig(config())
+  await h.controller.beginSignIn()
+  t.after(() => h.controller.stop())
+  return h
+}
+
+test('refresh at desktop warning, rotate before extending, follow the new deadline', async (t) => {
+  const h = await connected(t)
+  const send = t.mock.method(globalThis, 'fetch', async () => response())
+  const extended: string[] = []
+  h.extend = async (jwt) => {
+    extended.push(jwt)
+    assert.match(JSON.stringify(h.session.data.get(StorageKey.authTokens)), /rotated/)
+    return { deadline: at(60) }
+  }
+  t.mock.timers.tick(10 * minute - 1)
+  await flush()
+  assert.equal(send.mock.callCount(), 0)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.deepEqual(extended, [token()])
+  assert.equal(h.connects.length, 1)
+  assert.equal(h.controller.session?.minutes, undefined)
+  assert.equal((h.session.data.get(StorageKey.authTokens) as { deadline: number }).deadline, 60 * minute)
+  t.mock.timers.tick(40 * minute)
+  await flush()
+  assert.equal(send.mock.callCount(), 2)
+})
+
+test('invalid_grant clears refresh, prompts and runs interactive extension without restarting', async (t) => {
+  const h = await connected(t)
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'invalid_grant' }, { status: 400 }))
+  t.mock.timers.tick(10 * minute)
+  await flush()
+  assert.equal(h.controller.session?.minutes, 10)
+  assert.ok(!JSON.stringify(h.session.data.get(StorageKey.authTokens)).includes(REFRESH))
+  const extended: string[] = []
+  h.extend = async (jwt) => (extended.push(jwt), { deadline: at(60) })
+  await h.controller.beginSignIn()
+  assert.equal(h.ssoCalls.at(-1)?.sessionExtend, true)
+  assert.deepEqual(h.ssoCalls.at(-1)?.identity, h.connects[0]?.identity)
+  assert.deepEqual(extended, [JWT])
+  assert.equal(h.connects.length, 1)
+  assert.equal(h.disconnects, 0)
+  assert.equal(h.state().kind, 'connected')
+  assert.equal(h.controller.session?.minutes, undefined)
+})
+
+test('refresh for a different owner wipes both areas, stops and requires sign-in', async (t) => {
+  const h = await connected(t)
+  t.mock.method(globalThis, 'fetch', async () => response('another-user'))
+  const extend = t.mock.method(h, 'extend')
+  t.mock.timers.tick(10 * minute)
+  await flush()
+  assert.equal(extend.mock.callCount(), 0)
+  assert.equal(h.disconnects, 1)
+  assert.equal(h.mem.data.has(StorageKey.peerIdentity), false)
+  assert.equal(h.mem.data.has(StorageKey.authTokens), false)
+  assert.equal(h.session.data.size, 0)
+  assert.equal(h.state().kind, 'ready')
+})
+
+test('status changes advance the countdown, expiry keeps identity and cancels interactive sign-in', async (t) => {
+  const h = await connected(t, false)
+  h.controller.session?.update(at(2))
+  assert.equal(h.controller.session?.minutes, 2)
+  t.mock.timers.tick(minute)
+  assert.equal(h.controller.session?.minutes, 1)
+  const extend = t.mock.method(h, 'extend')
+  const late = deferred<AuthResult>()
+  h.runPkce = () => late.promise
+  const running = h.controller.beginSignIn()
+  await flush()
+  t.mock.timers.tick(minute)
+  await flush()
+  late.resolve(auth)
+  await running
+  assert.equal(extend.mock.callCount(), 0)
+  assert.equal(h.disconnects, 1)
+  assert.ok(h.mem.data.has(StorageKey.peerIdentity))
+  assert.equal(h.session.data.size, 0)
+  assert.deepEqual(h.state(), { kind: 'ready', canReconnect: false, notice: 'Your session expired. Sign in again to reconnect this device.' })
+})
+
+test('one refresh in flight; sign-out aborts and ignores a late response', async (t) => {
+  const h = await connected(t)
+  const late = deferred<Response>()
+  let signal: AbortSignal | null | undefined
+  const send = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init?: RequestInit) => {
+    signal = init?.signal
+    return late.promise
+  })
+  const extend = t.mock.method(h, 'extend')
+  t.mock.timers.tick(10 * minute)
+  await flush()
+  t.mock.timers.tick(2 * minute)
+  h.controller.session?.update(at(20))
+  await flush()
+  assert.equal(send.mock.callCount(), 1)
+  await h.controller.signOut()
+  assert.ok(signal?.aborted)
+  late.resolve(response())
+  await flush()
+  t.mock.timers.tick(60 * minute)
+  await flush()
+  assert.equal(extend.mock.callCount(), 0)
+  assert.equal(h.session.data.size, 0)
+  assert.ok(h.mem.data.has(StorageKey.peerIdentity))
+  assert.ok(h.events.includes(`revoke except ${MGMT}/*`))
+  assert.equal(h.disconnects, 1)
+})
+
+test('stay signed in moves only the refresh grant; forget clears both areas and cancels timers', async (t) => {
+  const h = await connected(t)
+  const send = t.mock.method(globalThis, 'fetch', async () => response())
+  const record = h.session.data.get(StorageKey.authTokens)
+  assert.ok(JSON.stringify(record).includes(REFRESH))
+  assert.ok(!JSON.stringify(record).includes(JWT))
+  assert.equal(h.mem.data.has(StorageKey.authTokens), false)
+  await h.sessionsStore.staySignedIn(true)
+  assert.deepEqual(h.mem.data.get(StorageKey.authTokens), record)
+  assert.equal(h.session.data.size, 0)
+  await h.sessionsStore.staySignedIn(false)
+  assert.deepEqual(h.session.data.get(StorageKey.authTokens), record)
+  assert.equal(h.mem.data.has(StorageKey.authTokens), false)
+  await h.controller.signOut(true)
+  t.mock.timers.tick(30 * minute)
+  await flush()
+  assert.equal(send.mock.callCount(), 0)
+  assert.equal(h.mem.data.has(StorageKey.peerIdentity), false)
+  assert.equal(h.session.data.size, 0)
+})
+
+test('F-2: a changed peer key stops the client, own storage events do not', async (t) => {
+  const h = await connected(t)
+  h.controller.identityChanged(h.mem.data.get(StorageKey.peerIdentity))
+  assert.equal(h.disconnects, 0)
+  h.controller.identityChanged(stored({ identity: identity('X') }))
+  await flush()
+  assert.equal(h.disconnects, 1)
+  assert.equal(h.state().kind, 'ready')
+  assert.equal(h.session.data.size, 0)
+})
+
+test('a reopened portal uses the saved grant only for its original provider', async (t) => {
+  const h = await connected(t)
+  h.controller.stop()
+  const reopened = harness(Object.fromEntries(h.mem.data), false, true)
+  reopened.session.data.set(StorageKey.authTokens, h.session.data.get(StorageKey.authTokens))
+  reopened.deadline = at(12)
+  reopened.flow = { ...pkceFlow, tokenEndpoint: 'https://other.example/token' }
+  const send = t.mock.method(globalThis, 'fetch', async () => response())
+  await reopened.controller.setConfig(config())
+  await reopened.controller.reconnect()
+  t.mock.timers.tick(2 * minute)
+  await flush()
+  assert.equal(reopened.ssoCalls[0]?.sessionExtend, true)
+  assert.equal(send.mock.callCount(), 0)
+  assert.equal(reopened.controller.session?.minutes, 10)
+  reopened.controller.stop()
+})
+
+test('interactive extension never compares ID and access subjects or starts a second client', async (t) => {
+  const h = await connected(t, false)
+  const extend = t.mock.method(h, 'extend')
+  h.flow = { ...pkceFlow, useIDToken: true }
+  t.mock.timers.tick(10 * minute)
+  await h.controller.beginSignIn()
+  await flush()
+  assert.equal(extend.mock.callCount(), 0)
+  assert.equal(h.connects.length, 1)
+  assert.equal(h.mem.data.has(StorageKey.peerIdentity), false)
+  assert.equal(h.state().kind, 'ready')
+})
+
+test('a client that can no longer extend requires full sign-in, redacting the failure', async (t) => {
+  const h = await connected(t)
+  t.mock.method(globalThis, 'fetch', async () => response())
+  h.extend = async () => { throw { code: 'FailedPrecondition', message: REFRESH } }
+  t.mock.timers.tick(10 * minute)
+  await flush()
+  assert.equal(h.state().kind, 'ready')
+  assert.ok(!JSON.stringify(h.states).includes(REFRESH))
+  assert.ok(h.mem.data.has(StorageKey.peerIdentity))
+  assert.equal(h.session.data.size, 0)
+})
 
 test('PKCE sign-in: generates and stores an identity, starts the client with the JWT, reports connected', async () => {
   const h = harness()

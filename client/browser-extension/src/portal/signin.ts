@@ -31,6 +31,8 @@ export type SignInState =
 export type SignInEvent =
   | { type: 'config'; managementURL: string | undefined; reason?: string; availability: Availability }
   | { type: 'signInRequested' }
+  | { type: 'extendRequested' }
+  | { type: 'resumed'; email?: string; notice?: string }
   | { type: 'permissionNeeded'; origins: string[] }
   | { type: 'flowStarted'; flowKind: SSOFlow['kind'] }
   | { type: 'deviceCode'; code: DeviceCodeInfo }
@@ -73,6 +75,10 @@ export function reduce(state: SignInState, event: SignInEvent): SignInState {
         : { kind: 'ready', ...event.availability }
     case 'signInRequested':
       return state.kind === 'ready' || state.kind === 'error' ? { kind: 'fetching-flow' } : state
+    case 'extendRequested':
+      return state.kind === 'connected' ? { kind: 'fetching-flow' } : state
+    case 'resumed':
+      return { kind: 'connected', email: event.email, notice: event.notice }
     case 'permissionNeeded':
       return state.kind === 'fetching-flow' ? { kind: 'awaiting-permission', origins: event.origins } : state
     case 'flowStarted':

@@ -70,6 +70,23 @@ export class PortalClient {
     return this.current
   }
 
+  sessionDeadline(): string | null {
+    return this.handle?.sessionDeadline() ?? null
+  }
+
+  async extendAuthSession(jwt: string): Promise<{ deadline: string | null }> {
+    if (!this.handle) throw { code: 'FailedPrecondition' }
+    try {
+      return await withTimeout(this.handle.extendAuthSession(jwt), 35_000, 'Extending session')
+    } catch (e) {
+      const { code, message } = (e ?? {}) as { code?: unknown; message?: unknown }
+      if (code === 'Unauthenticated' && typeof message === 'string' && /already registered by a different user/i.test(message)) {
+        throw { code: 'account_changed' }
+      }
+      throw { code: code === 'FailedPrecondition' || code === 'NotFound' ? code : 'extension_failed' }
+    }
+  }
+
   private setState(state: ClientState): void {
     this.current = state
     this.onState(state)

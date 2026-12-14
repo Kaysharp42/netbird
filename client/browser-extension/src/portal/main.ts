@@ -4,10 +4,12 @@ import { summarizeStatus } from '../shared/netbird-status.ts'
 import type { NetBirdGlobals, NetBirdStatus } from '../shared/netbird-types.ts'
 import { runDeviceFlow } from '../shared/oauth/device.ts'
 import { runPkceFlow } from '../shared/oauth/pkce.ts'
+import { getLocal, StorageKey } from '../shared/storage.ts'
 import { loadPortalConfig, type PortalConfig } from './config.ts'
 import { chromeLocalStore } from './identity.ts'
 import { PortalClient, startPolling, type ClientState, type Result } from './netbird-client.ts'
 import { acquirePortalLock } from './portal-lock.ts'
+import { chromeSessions } from './session-store.ts'
 import { SignInController } from './signin-controller.ts'
 import { describeState, initialState, isBusy, type SignInView } from './signin.ts'
 import { loadRuntime } from './wasm-runtime.ts'
@@ -61,9 +63,14 @@ function buildSignInPanel() {
   const proceed = button('Allow access and continue')
   const cancel = button('Cancel')
   const signOut = button('Sign out')
-  const buttons = el('p', {}, signIn, ' ', useDeviceCode, ' ', reconnect, ' ', proceed, ' ', cancel, ' ', signOut)
+  const forget = button('Sign out and forget this device')
+  const stay = el('input', { type: 'checkbox' })
+  const storageError = el('p', { role: 'alert' })
+  const countdown = el('p', { role: 'status' })
+  const buttons = el('p', {}, signIn, ' ', useDeviceCode, ' ', reconnect, ' ', proceed, ' ', cancel, ' ', signOut, ' ', forget)
 
-  const section = el('section', { 'aria-labelledby': 'signin-heading' }, el('h2', { id: 'signin-heading' }, 'Sign in'), status, notice, error, hostBox, codeBox, buttons)
+  const section = el('section', { 'aria-labelledby': 'signin-heading' }, el('h2', { id: 'signin-heading' }, 'Sign in'), status, notice, error, hostBox, codeBox,
+    el('label', {}, stay, ' Stay signed in on this device (save the refresh token after Edge closes)'), storageError, countdown, buttons)
 
   return {
     section,
@@ -73,13 +80,16 @@ function buildSignInPanel() {
     proceed,
     cancel,
     signOut,
+    forget,
+    stay,
+    storageError,
     copyButton,
     codeText: () => userCode.textContent ?? '',
     setCopyNote: (text: string) => {
       copyNote.textContent = text
     },
     // `enabled` gates the actions that start something; Cancel and Sign out always work.
-    set(view: SignInView, enabled: boolean) {
+    set(view: SignInView, enabled: boolean, connected = false, minutes?: number) {
       status.textContent = view.status
       notice.textContent = view.notice ?? ''
       error.textContent = view.error ?? ''
@@ -94,14 +104,17 @@ function buildSignInPanel() {
         verification.textContent = ''
         copyNote.textContent = ''
       }
-      signIn.hidden = view.signIn === undefined
-      if (view.signIn !== undefined) signIn.textContent = view.signIn
-      useDeviceCode.hidden = !view.useDeviceCode
+      const extend = view.signOut && minutes !== undefined
+      countdown.textContent = minutes === undefined ? '' : `Session expires in ${minutes} min`
+      signIn.hidden = view.signIn === undefined && !extend
+      signIn.textContent = extend ? 'Sign in to extend' : view.signIn ?? 'Sign in'
+      useDeviceCode.hidden = !view.useDeviceCode && !extend
       reconnect.hidden = !view.reconnect
       reconnect.textContent = view.reconnectLabel
       proceed.hidden = !view.proceed
       cancel.hidden = !view.cancel
-      signOut.hidden = !view.signOut
+      signOut.hidden = !connected
+      forget.hidden = !connected && view.signIn === undefined
       signIn.disabled = useDeviceCode.disabled = reconnect.disabled = proceed.disabled = !enabled
     },
   }
@@ -303,11 +316,25 @@ async function main(): Promise<void> {
   // The lock is held until this tab goes away, so it is never released.
 
   const ui = buildUi(root)
+  const { signIn } = ui
+  signIn.stay.checked = await getLocal(StorageKey.staySignedIn) === true
+  signIn.stay.addEventListener('change', async () => {
+    signIn.stay.disabled = true
+    signIn.storageError.textContent = ''
+    try {
+      await chromeSessions.staySignedIn(signIn.stay.checked)
+    } catch {
+      signIn.stay.checked = !signIn.stay.checked
+      signIn.storageError.textContent = 'Could not change token storage. Sign out to clear saved tokens.'
+    } finally {
+      signIn.stay.disabled = false
+    }
+  })
   let config = await loadPortalConfig()
   const refreshConfig = async (): Promise<void> => {
     config = await loadPortalConfig()
-    ui.setConfig(config, await permissionGranted(config))
     await controller?.setConfig(config)
+    ui.setConfig(config, await permissionGranted(config))
     render()
   }
 
@@ -320,14 +347,15 @@ async function main(): Promise<void> {
     const clientState = client?.state ?? 'idle'
     const clientIdle = runtime === 'ready' && (clientState === 'idle' || clientState === 'failed')
     if (controller) {
-      ui.signIn.set(describeState(controller.state), clientIdle)
+      const connected = clientState === 'connected' && isBusy(controller.state)
+      ui.signIn.set(describeState(controller.state), clientIdle || connected, connected, controller.session?.minutes)
     } else {
       const status = runtime === 'loading' ? 'Waiting for the NetBird runtime...' : 'Sign-in is unavailable until the NetBird runtime loads.'
       ui.signIn.set({ ...describeState(initialState), status }, false)
     }
     ui.dev?.setEnabled({
       connect: clientIdle && config.managementURL !== undefined && (controller === undefined || !isBusy(controller.state)),
-      disconnect: clientState === 'connected',
+      disconnect: clientState === 'connected' && (!controller || !isBusy(controller.state)),
     })
     ui.setFetchEnabled(clientState === 'connected')
     ui.setClientState(clientState)
@@ -338,7 +366,10 @@ async function main(): Promise<void> {
     stopPolling = undefined
     if (state === 'connected' && client) {
       const c = client
-      stopPolling = startPolling(() => c.status(), STATUS_POLL_MS, (result) => ui.setStatus(result))
+      stopPolling = startPolling(() => c.status(), STATUS_POLL_MS, (result) => {
+        ui.setStatus(result)
+        if (result.ok) controller?.session?.update(c.sessionDeadline() ?? result.value.sessionExpiresAt ?? null)
+      })
     } else {
       ui.setStatus(undefined)
     }
@@ -347,11 +378,18 @@ async function main(): Promise<void> {
 
   ui.setConfig(config, await permissionGranted(config))
   render()
-  chrome.storage.onChanged.addListener((_changes, area) => {
-    if (area === 'local') void refreshConfig()
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return
+    if (StorageKey.peerIdentity in changes) controller?.identityChanged(changes[StorageKey.peerIdentity]?.newValue)
+    if (StorageKey.managementURL in changes || StorageKey.deviceName in changes) {
+      void refreshConfig().catch(() => {
+        controller?.stop()
+        void client?.disconnect()
+        ui.setRuntimeNote('Could not reload settings. Reload this tab.')
+      })
+    }
   })
 
-  const { signIn } = ui
   signIn.signIn.addEventListener('click', () => void controller?.beginSignIn(false))
   signIn.useDeviceCode.addEventListener('click', () => void controller?.beginSignIn(true))
   signIn.reconnect.addEventListener('click', () => void controller?.reconnect())
@@ -359,6 +397,7 @@ async function main(): Promise<void> {
   signIn.proceed.addEventListener('click', () => void controller?.continueSignIn())
   signIn.cancel.addEventListener('click', () => void controller?.cancel())
   signIn.signOut.addEventListener('click', () => void controller?.signOut())
+  signIn.forget.addEventListener('click', () => void controller?.signOut(true))
   signIn.copyButton.addEventListener('click', () => {
     navigator.clipboard.writeText(signIn.codeText()).then(
       () => signIn.setCopyNote('Copied.'),
@@ -404,10 +443,15 @@ async function main(): Promise<void> {
     client = portalClient
     runtime = 'ready'
     ui.setRuntimeNote('NetBird runtime ready.')
-    const stopOnUnload = (): void => void portalClient.disconnect()
+    const stopOnUnload = (): void => {
+      controller?.stop()
+      void portalClient.disconnect()
+    }
     window.addEventListener('pagehide', stopOnUnload)
     window.addEventListener('beforeunload', stopOnUnload)
     void wasm.exited.then((error) => {
+      controller?.stop()
+      stopPolling?.()
       runtime = 'unavailable'
       ui.setRuntimeNote(`${error.message}. Reload this tab to start again.`)
       render()
@@ -421,8 +465,9 @@ async function main(): Promise<void> {
     controller = new SignInController({
       getSSOFlow: (options) => getSSOFlow(options),
       generateIdentity: () => netbirdGenerateIdentity(),
-      runPkce: (flow, signal) =>
+      runPkce: (flow, signal, forceAccountPrompt) =>
         runPkceFlow(flow, {
+          forceAccountPrompt,
           redirectUri: chrome.identity.getRedirectURL(),
           launchWebAuthFlow: (details) => chrome.identity.launchWebAuthFlow(details),
           allowInsecureHttp: __DEV__,
@@ -443,6 +488,7 @@ async function main(): Promise<void> {
       },
       store: chromeLocalStore,
       client: portalClient,
+      sessions: { store: chromeSessions, client: portalClient },
       allowHttp: __DEV__,
       redirectUri: chrome.identity.getRedirectURL(),
       onState: () => render(),
