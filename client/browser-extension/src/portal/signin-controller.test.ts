@@ -203,7 +203,7 @@ for (const failure of ['network', 'timeout', 'server', 'flow', 'permission', 'mi
   })
 }
 
-async function raceInteractiveWithRetry(t: TestContext, success: boolean, remaining = 50) {
+async function startRenewalRace(t: TestContext, remaining = 6) {
   const h = await connected(t)
   const retry = deferred<Response>()
   let attempts = 0
@@ -219,6 +219,11 @@ async function raceInteractiveWithRetry(t: TestContext, success: boolean, remain
   assert.equal(attempts, 2)
   const extended: string[] = []
   h.extend = async (jwt) => (extended.push(jwt), { deadline: at(10 + remaining) })
+  return { h, extended, interactive, login, retry }
+}
+
+async function raceInteractiveWithRetry(t: TestContext, success: boolean, remaining = 50) {
+  const { h, extended, interactive, login, retry } = await startRenewalRace(t, remaining)
   login.resolve(auth)
   await flush()
   assert.deepEqual(extended, [])
@@ -232,6 +237,68 @@ async function raceInteractiveWithRetry(t: TestContext, success: boolean, remain
 test('interactive completion waits for a silent retry and extends when the retry fails', (t) => raceInteractiveWithRetry(t, false))
 test('interactive completion does not duplicate a successful silent extension', (t) => raceInteractiveWithRetry(t, true))
 test('a successful silent extension with six minutes left does not trigger a second extension', (t) => raceInteractiveWithRetry(t, true, 6))
+
+test('silent success before PKCE completes suppresses only the overlapping interactive extension', async (t) => {
+  const { h, extended, interactive, login, retry } = await startRenewalRace(t)
+  retry.resolve(response())
+  await flush()
+  assert.equal(h.controller.session?.minutes, 6)
+  assert.equal(h.state().kind, 'pkce')
+  assert.deepEqual(extended, [token()])
+  login.resolve(auth)
+  await interactive
+  assert.deepEqual(extended, [token()], 'the overlapping PKCE result must not renew twice')
+  assert.equal(h.state().kind, 'connected')
+
+  h.runPkce = async () => ({ ...auth, jwt: 'independent' })
+  await h.controller.beginSignIn()
+  assert.deepEqual(extended, [token(), 'independent'])
+})
+
+test('silent failure before PKCE completes still allows interactive renewal', async (t) => {
+  const { extended, interactive, login, retry } = await startRenewalRace(t)
+  retry.resolve(new Response(null, { status: 503 }))
+  await flush()
+  login.resolve(auth)
+  await interactive
+  assert.deepEqual(extended, [JWT])
+})
+
+test('a late PKCE result leaves the next scheduled silent renewal armed', async (t) => {
+  const { h, extended, interactive, login, retry } = await startRenewalRace(t, 50)
+  retry.resolve(response())
+  await flush()
+  login.resolve(auth)
+  await interactive
+  t.mock.method(globalThis, 'fetch', async () => response())
+  h.extend = async (jwt) => (extended.push(jwt), { deadline: at(100) })
+  t.mock.timers.tick(40 * minute)
+  await flush()
+  assert.deepEqual(extended, [token(), token()])
+})
+
+test('silent success cannot hide an interactive account switch', async (t) => {
+  const { h, extended, interactive, login, retry } = await startRenewalRace(t)
+  retry.resolve(response())
+  await flush()
+  login.resolve({ ...auth, subject: 'another-user' })
+  await interactive
+  await flush()
+  assert.deepEqual(extended, [token()])
+  assert.equal(h.state().kind, 'ready')
+  assert.equal(h.mem.data.has(StorageKey.peerIdentity), false)
+})
+
+test('cancel while waiting for a silent failure discards the interactive token', async (t) => {
+  const { h, extended, interactive, login, retry } = await startRenewalRace(t)
+  login.resolve(auth)
+  await flush()
+  await h.controller.cancel()
+  retry.resolve(new Response(null, { status: 503 }))
+  await interactive
+  assert.deepEqual(extended, [])
+  assert.equal(h.state().kind, 'connected')
+})
 
 test('dev HTTP token endpoint works for silent refresh as well as sign-in', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })

@@ -88,7 +88,7 @@ export class SignInController {
   readonly session?: SessionManager
   private owner?: StoredIdentity
   private connectedDeviceName?: string
-  private extending = false
+  private extending: ReturnType<SessionManager['beginExtension']>
   private forceAccountPrompt = false
   private stopping = false
 
@@ -180,7 +180,7 @@ export class SignInController {
   async beginSignIn(forceDevice = false): Promise<void> {
     const url = this.config.managementURL
     if (url === undefined || this.stopping) return
-    const extend = this.current.kind === 'connected' && this.session?.minutes !== undefined
+    const extend = this.current.kind === 'connected' ? this.session?.beginExtension() : undefined
     if (!this.dispatch({ type: extend ? 'extendRequested' : 'signInRequested' })) return
     this.extending = extend
     const run = new AbortController()
@@ -267,7 +267,7 @@ export class SignInController {
     this.forceAccountPrompt = false
     this.dispatch({ type: 'tokenObtained' })
     if (this.extending) {
-      await this.session!.extend(flow, result)
+      await this.extending(flow, result, run.signal)
       if (!run.signal.aborted) this.resume()
       return
     }
@@ -369,7 +369,7 @@ export class SignInController {
   }
 
   private resume(notice?: string): void {
-    this.extending = false
+    this.extending = undefined
     this.dispatch({ type: 'resumed', email: this.owner?.email, notice })
   }
 
@@ -383,7 +383,7 @@ export class SignInController {
     this.run?.abort()
     this.pending = undefined
     this.owner = undefined
-    this.extending = false
+    this.extending = undefined
     this.session?.stop()
   }
 

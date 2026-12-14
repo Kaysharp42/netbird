@@ -26,8 +26,11 @@ interface Active {
   grant?: Grant
   attempted: boolean
   busy: boolean
-  silent?: Promise<'extended' | void>
+  generation: number
+  silent?: Promise<void>
 }
+
+type Renewal = { flow: SSOFlow; result: AuthResult; generation: number; signal: AbortSignal } | { grant: Grant }
 
 export class SessionManager {
   private readonly deps: SessionDeps
@@ -41,7 +44,7 @@ export class SessionManager {
 
   async start(owner: StoredIdentity, initial?: { flow: SSOFlow; refreshToken?: string }): Promise<void> {
     this.stop()
-    const active: Active = { owner, abort: new AbortController(), deadline: null, attempted: false, busy: true }
+    const active: Active = { owner, abort: new AbortController(), deadline: null, attempted: false, busy: true, generation: 0 }
     this.active = active
     active.grant = initial ? grantFor(initial.flow, initial.refreshToken) : await this.deps.store.load(owner)
     if (this.active !== active) return
@@ -101,12 +104,16 @@ export class SessionManager {
     if (silent && active.grant) active.silent = this.renew(active, { grant: active.grant })
   }
 
-  async extend(flow: SSOFlow, result: AuthResult): Promise<void> {
+  /** Capture the session before discovery, permission prompts or interactive SSO can yield. */
+  beginExtension() {
     const active = this.active
-    if (!active) return
-    if (active.silent && (await active.silent) === 'extended') return
-    if (!this.live(active) || active.busy || active.deadline === null || active.deadline - Date.now() > LEAD) return
-    await this.renew(active, { flow, result })
+    if (!active || this.minutes === undefined) return
+    const generation = active.generation
+    return async (flow: SSOFlow, result: AuthResult, signal: AbortSignal): Promise<void> => {
+      if (active.silent) await active.silent
+      if (signal.aborted || !this.live(active) || active.busy) return
+      await this.renew(active, { flow, result, generation, signal })
+    }
   }
 
   private live(active: Active): boolean {
@@ -116,10 +123,10 @@ export class SessionManager {
     return false
   }
 
-  private async renew(active: Active, request: { flow: SSOFlow; result: AuthResult } | { grant: Grant }): Promise<'extended' | void> {
-    active.busy = active.attempted = true
+  private async renew(active: Active, request: Renewal): Promise<void> {
+    active.busy = true
+    if ('grant' in request) active.attempted = true
     const { owner } = active
-    let outcome: 'extended' | undefined
     try {
       const flow = 'flow' in request ? request.flow : await this.deps.flow(request.grant.device)
       if (!this.live(active)) return
@@ -130,19 +137,23 @@ export class SessionManager {
         if (flow.tokenEndpoint !== endpoint || flow.clientID !== clientID || flow.audience !== audience) throw new Error('Provider changed')
       }
       await this.deps.store.check(owner)
-      if (!this.live(active)) return
+      if (!this.live(active) || ('signal' in request && request.signal.aborted)) return
       const result = 'result' in request
         ? request.result
         : await refreshToken(flow, request.grant.token, active.abort.signal, fetch, this.deps.allowInsecureHttp)
       if (!this.live(active)) return
       if (result.subject !== owner.subject) return this.end(true, 'The account changed. Sign in again to register this device.')
+      if ('result' in request) {
+        if (request.generation !== active.generation || active.deadline === null || active.deadline - Date.now() > LEAD) return
+        active.attempted = true
+      }
       active.grant = grantFor(flow, result.refreshToken) ?? active.grant
       await this.save(active) // A rotated grant must be durable before its JWT is used.
-      if (!this.live(active)) return
+      if (!this.live(active) || ('signal' in request && request.signal.aborted)) return
       const { deadline } = await this.deps.client.extendAuthSession(result.jwt)
       if (!this.live(active)) return
       // Management already accepted this extension, even if persisting its deadline fails.
-      outcome = 'extended'
+      active.generation++
       active.deadline = parseDeadline(deadline)
       // A server issuing very short sessions must not cause a tight refresh loop.
       active.attempted = active.deadline !== null && active.deadline - Date.now() <= LEAD
@@ -166,7 +177,6 @@ export class SessionManager {
       active.busy = false
       this.schedule(active)
     }
-    return outcome
   }
 }
 
