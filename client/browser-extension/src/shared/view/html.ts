@@ -126,14 +126,14 @@ const UNSAFE_ATTRIBUTES = new Set([
 
 const FORM_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 
-const ENTITIES: Readonly<Record<string, string>> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  nbsp: '\u00a0',
-}
+const ENTITIES: ReadonlyMap<string, string> = new Map([
+  ['amp', '&'],
+  ['lt', '<'],
+  ['gt', '>'],
+  ['quot', '"'],
+  ['apos', "'"],
+  ['nbsp', '\u00a0'],
+])
 
 class ParseReject extends Error {
   code: ViewRejectCode
@@ -195,7 +195,7 @@ function decodeEntities(raw: string): DecodeResult {
       while (j < raw.length && /[A-Za-z0-9]/.test(raw[j]!)) j++
       const name = raw.slice(i + 1, j)
       if (raw[j] === ';') {
-        const value = ENTITIES[name]
+        const value = ENTITIES.get(name)
         if (value === undefined) return { ok: false }
         out += value
         i = j + 1
@@ -203,7 +203,7 @@ function decodeEntities(raw: string): DecodeResult {
       }
       // Missing semicolon on a known entity is malformed; unknown bare names
       // such as query text `&b=2` stay literal.
-      if (ENTITIES[name] !== undefined) return { ok: false }
+      if (ENTITIES.has(name)) return { ok: false }
       out += '&'
       i++
       continue

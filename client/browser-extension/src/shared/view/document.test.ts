@@ -6,6 +6,7 @@ import {
   MAX_RECORDS,
   MAX_SERIALIZED_BYTES,
   MAX_STRING_BYTES,
+  isBlockedParsedHost,
   parseDocument,
 } from './index.ts'
 import type { ParseResult, ResponseMetadata, ViewRecord, ViewRejectCode } from './index.ts'
@@ -201,8 +202,18 @@ test('loopback, link-local, metadata, noncanonical numeric aliases and zones are
     ['https://[::]/', 'blocked_destination'],
     ['https://[::ffff:127.0.0.1]/', 'blocked_destination'],
     ['https://[::ffff:169.254.169.254]/', 'blocked_destination'],
+    ['https://[::ffff:0:127.0.0.1]/', 'blocked_destination'],
+    ['https://[::ffff:0:169.254.169.254]/', 'blocked_destination'],
+    ['https://[::ffff:0:100.100.100.200]/', 'blocked_destination'],
+    ['https://[64:ff9b:1::127.0.0.1]/', 'blocked_destination'],
+    ['https://[64:ff9b:1:7f00:0:100::]/', 'blocked_destination'],
+    ['https://[64:ff9b:1:a9fe:a9:fe00::]/', 'blocked_destination'],
     ['https://[fe80::1]/', 'blocked_destination'],
+    ['https://[febf::1]/', 'blocked_destination'],
+    ['https://[fec0::1]/', 'blocked_destination'],
+    ['https://[ff02::1]/', 'blocked_destination'],
     ['https://[fd00:ec2::254]/', 'blocked_destination'],
+    ['https://[fd20:ce::254]/', 'blocked_destination'],
     ['https://[fe80::1%25eth0]/', 'invalid_url'],
     ['https://metadata.google.internal/', 'blocked_destination'],
     ['https://metadata.goog/', 'blocked_destination'],
@@ -211,6 +222,60 @@ test('loopback, link-local, metadata, noncanonical numeric aliases and zones are
   for (const [href, code] of cases) {
     assertReject(linkResult(href), code)
   }
+})
+
+test('metadata destinations are rejected for document URLs and all action references', () => {
+  const urls = [
+    'https://169.254.169.254/latest/meta-data/',
+    'https://100.100.100.200/latest/',
+    'https://[fd00:ec2::254]/latest/',
+    'https://[fd20:ce::254]/computeMetadata/',
+    'https://metadata.google.internal/computeMetadata/',
+    'https://metadata.goog/computeMetadata/',
+  ]
+  for (const url of urls) {
+    assertReject(parseHtml('<p>x</p>', [], url), 'invalid_document_url')
+    assertReject(parseHtml(`<a href="${url}">x</a>`), 'blocked_destination')
+    assertReject(parseHtml(`<img src="${url}image.png">`), 'blocked_destination')
+    assertReject(parseHtml(`<form action="${url}submit"><input name="x"></form>`), 'blocked_destination')
+  }
+})
+
+test('isBlockedParsedHost fails closed on noncanonical numeric IPv4 aliases', () => {
+  for (const host of [
+    '127.0.0.1',
+    '127.1',
+    '2130706433',
+    '0x7f000001',
+    '0177.0.0.1',
+    '1.2.3.4.5',
+    'public.123',
+    '::1',
+    '[::ffff:0:127.0.0.1]',
+    '[fd20:ce::254]',
+  ]) {
+    assert.equal(isBlockedParsedHost(host), true, host)
+  }
+  assert.equal(isBlockedParsedHost('app.internal.example'), false)
+  assert.equal(isBlockedParsedHost('8.8.8.8'), false)
+})
+
+test('empty fragments are stripped from resolved link, image and form actions', () => {
+  const links = assertOk(parseHtml('<a href="#">self</a><a href="/x#">x</a>'))
+  assert.deepEqual(links.actions.get(1), { kind: 'link', method: 'GET', url: DOC })
+  assert.deepEqual(links.actions.get(2), { kind: 'link', method: 'GET', url: 'https://app.internal.example/x' })
+
+  const image = assertOk(parseHtml('<img src="/logo.png#" alt="logo">'))
+  assert.deepEqual(image.actions.get(1), { kind: 'image', url: 'https://app.internal.example/logo.png' })
+
+  const form = assertOk(parseHtml('<form action="/submit#"><input name="q"></form>'))
+  assert.deepEqual(form.actions.get(1), { kind: 'form', method: 'GET', url: 'https://app.internal.example/submit' })
+
+  const formSelf = assertOk(parseHtml('<form action="#"><input name="q"></form>'))
+  assert.deepEqual(formSelf.actions.get(1), { kind: 'form', method: 'GET', url: DOC })
+
+  const defaultWithEmptyFragment = assertOk(parseHtml('<form><input name="q"></form>', [], DOC + '#'))
+  assert.deepEqual(defaultWithEmptyFragment.actions.get(1), { kind: 'form', method: 'GET', url: DOC })
 })
 
 test('response headers enforce status, content type, nosniff, disposition, encodings and policies', () => {
@@ -403,6 +468,12 @@ test('malformed markup, comments, doctypes and entities fail closed', () => {
     '<p>&#0;</p>',
     '<p>&#xD800;</p>',
     '<p>&#x1F;</p>',
+    '<p>&constructor;</p>',
+    '<p>&toString;</p>',
+    '<p>&valueOf;</p>',
+    '<p>&hasOwnProperty;</p>',
+    '<img src="/x.png" alt="&constructor;">',
+    '<img src="/x.png" alt="&toString;">',
     '<a href="/a?x=1&amp=2">x</a>',
   ]
   for (const html of badEntities) {
@@ -411,6 +482,9 @@ test('malformed markup, comments, doctypes and entities fail closed', () => {
 
   const accepted = assertOk(parseHtml('<p>Tom & Jerry R&D &#x1F600; &quot;ok&quot; &apos;x&apos;</p>'))
   assert.deepEqual(accepted.view.records, [{ kind: 'text', text: 'Tom & Jerry R&D 😀 "ok" \'x\'' }])
+  const bareUnknown = assertOk(parseHtml('<p>&constructor</p><img src="/x.png" alt="&valueOf">'))
+  assert.equal(bareUnknown.view.records[0]?.kind, 'text')
+  assert.deepEqual(bareUnknown.view.records[1], { kind: 'image', alt: '&valueOf', key: 1 })
   assertOk(parseHtml('<!doctype html><p>x</p>'))
   assertOk(parseHtml('<div>'.repeat(256) + '</div>'.repeat(256)))
 })

@@ -136,6 +136,18 @@ function blockedIPv6(h: readonly number[]): boolean {
   ) {
     return true // AWS IPv6 metadata fd00:ec2::254
   }
+  if (
+    h[0] === 0xfd20 &&
+    h[1] === 0x00ce &&
+    h[2] === 0 &&
+    h[3] === 0 &&
+    h[4] === 0 &&
+    h[5] === 0 &&
+    h[6] === 0 &&
+    h[7] === 0x0254
+  ) {
+    return true // GCP IPv6 metadata fd20:ce::254
+  }
 
   const embedded = (hi: number, lo: number): boolean => {
     return blockedIPv4((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff)
@@ -144,8 +156,19 @@ function blockedIPv6(h: readonly number[]): boolean {
   if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && (h[5] === 0 || h[5] === 0xffff)) {
     return embedded(h[6]!, h[7]!)
   }
+  // ::ffff:0:a.b.c.d (IPv4-translated, RFC 2765).
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+    return embedded(h[6]!, h[7]!)
+  }
+  // 64:ff9b::a.b.c.d (well-known NAT64 prefix).
   if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
     return embedded(h[6]!, h[7]!)
+  }
+  // 64:ff9b:1::/48 (local-use NAT64, RFC 8215) embeds IPv4 per RFC 6052
+  // for /48: first 16 bits in hextet 3, then the u octet, then 16 bits in
+  // the low byte of hextet 4 and high byte of hextet 5.
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) {
+    return embedded(h[3]!, ((h[4]! & 0xff) << 8) | (h[5]! >> 8))
   }
   return false
 }
@@ -165,8 +188,16 @@ export function isBlockedParsedHost(hostname: string): boolean {
     const groups = parseIPv6(hostname.slice(1, -1))
     return !groups || blockedIPv6(groups)
   }
+  if (hostname.includes(':')) {
+    const groups = parseIPv6(hostname)
+    return !groups || blockedIPv6(groups)
+  }
   const v4 = /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/.test(hostname) ? parseIPv4Canonical(hostname) : null
   if (v4) return blockedIPv4(v4[0], v4[1], v4[2], v4[3])
+  // Any numeric-looking final label that is not canonical dotted IPv4 is a
+  // shortened, integer, hex or zero-padded alias; block it rather than guess.
+  const labels = hostname.split('.')
+  if (isNumericIPv4Label(labels[labels.length - 1] ?? '')) return true
   return blockedHostname(hostname)
 }
 
@@ -299,7 +330,7 @@ export function resolveSameOriginReference(raw: string, documentUrl: URL): UrlRe
   const targetOrigin = `${target.url.protocol}//${target.url.hostname}:${target.url.port || (target.url.protocol === 'https:' ? '443' : '80')}`
   const docOrigin = `${documentUrl.protocol}//${documentUrl.hostname}:${documentUrl.port || (documentUrl.protocol === 'https:' ? '443' : '80')}`
   if (targetOrigin !== docOrigin) return failure('cross_origin')
-  if (target.url.hash !== '') {
+  if (target.url.hash !== '' || target.url.href.endsWith('#')) {
     const stripped = new URL(target.url.href)
     stripped.hash = ''
     if (utf8Bytes(stripped.href) > MAX_URL_BYTES) return failure('invalid_url')
