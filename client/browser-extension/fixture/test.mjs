@@ -29,7 +29,7 @@ after(async () => {
   });
 });
 
-function request(path, { method = 'GET', headers = {}, body } = {}) {
+function request(path, { method = 'GET', headers = {}, body, onData } = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -42,12 +42,16 @@ function request(path, { method = 'GET', headers = {}, body } = {}) {
       },
       (res) => {
         const chunks = [];
-        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('data', (chunk) => {
+          chunks.push(chunk);
+          if (onData) onData(chunk);
+        });
         res.on('end', () => {
           const buf = Buffer.concat(chunks);
           resolve({
             status: res.statusCode,
             headers: res.headers,
+            rawHeaders: res.rawHeaders,
             body: buf,
             text: () => buf.toString('utf8'),
           });
@@ -58,6 +62,21 @@ function request(path, { method = 'GET', headers = {}, body } = {}) {
     if (body !== undefined) req.write(body);
     req.end();
   });
+}
+
+function buildMultipart(parts, boundary = 'fixture-boundary-123') {
+  const chunks = [];
+  for (const part of parts) {
+    chunks.push(Buffer.from(`--${boundary}\r\n`));
+    const filename = part.filename !== undefined ? `; filename="${part.filename}"` : '';
+    let headers = `Content-Disposition: form-data; name="${part.name}"${filename}\r\n`;
+    if (part.contentType) headers += `Content-Type: ${part.contentType}\r\n`;
+    chunks.push(Buffer.from(headers + '\r\n'));
+    chunks.push(Buffer.isBuffer(part.data) ? part.data : Buffer.from(part.data, 'utf8'));
+    chunks.push(Buffer.from('\r\n'));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`));
+  return { boundary, body: Buffer.concat(chunks) };
 }
 
 function crc32(buf) {
@@ -597,4 +616,337 @@ test('/ws echoes text, binary, ping, fragmented messages, and closes cleanly', a
   } finally {
     ws.terminate();
   }
+});
+
+test('/login, /account, and /logout manage a session cookie', async () => {
+  const loginPage = await request('/login');
+  assert.equal(loginPage.status, 200);
+  assert.match(loginPage.headers['content-type'], /^text\/html/);
+  assert.match(loginPage.text(), /<form[^>]+method="post"[^>]+action="\/login"/);
+  assert.match(loginPage.text(), /name="user"/);
+
+  const noSession = await request('/account');
+  assert.equal(noSession.status, 302);
+  assert.equal(noSession.headers.location, '/login');
+
+  const login = await request('/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'user=alice',
+  });
+  assert.equal(login.status, 303);
+  assert.equal(login.headers.location, '/account');
+  const setCookies = login.headers['set-cookie'];
+  assert.ok(Array.isArray(setCookies) && setCookies.length === 1);
+  assert.match(setCookies[0], /^fixture_session=[^;]+;/);
+  assert.match(setCookies[0], /HttpOnly/);
+  assert.match(setCookies[0], /SameSite=Lax/);
+  assert.match(setCookies[0], /Path=\//);
+  const cookiePair = setCookies[0].split(';')[0];
+
+  const account = await request('/account', { headers: { cookie: cookiePair } });
+  assert.equal(account.status, 200);
+  assert.match(account.text(), /Signed in as alice/);
+  assert.match(account.text(), /<form[^>]+method="post"[^>]+action="\/logout"/);
+
+  const emptyUser = await request('/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'user=',
+  });
+  assert.equal(emptyUser.status, 400);
+
+  const badType = await request('/login', {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain' },
+    body: 'user=alice',
+  });
+  assert.equal(badType.status, 415);
+
+  const logout = await request('/logout', {
+    method: 'POST',
+    headers: { cookie: cookiePair },
+  });
+  assert.equal(logout.status, 303);
+  assert.equal(logout.headers.location, '/login');
+  const cleared = logout.headers['set-cookie'];
+  assert.ok(Array.isArray(cleared) && cleared.length === 1);
+  assert.match(cleared[0], /^fixture_session=;/);
+  assert.match(cleared[0], /Max-Age=0/);
+  assert.match(cleared[0], /Path=\//);
+  assert.match(cleared[0], /HttpOnly/);
+
+  const afterLogout = await request('/account', { headers: { cookie: 'fixture_session=' } });
+  assert.equal(afterLogout.status, 302);
+  assert.equal(afterLogout.headers.location, '/login');
+});
+
+test('/cookie/scoped sets Strict and Path=/sub cookies, /sub/check reports them', async () => {
+  const set = await request('/cookie/scoped');
+  assert.equal(set.status, 302);
+  assert.equal(set.headers.location, '/sub/check');
+  const cookies = set.headers['set-cookie'];
+  assert.ok(Array.isArray(cookies) && cookies.length === 2);
+  const strict = cookies.find((c) => c.startsWith('fixture_strict='));
+  const sub = cookies.find((c) => c.startsWith('fixture_sub='));
+  assert.ok(strict, 'strict cookie is set');
+  assert.match(strict, /SameSite=Strict/);
+  assert.match(strict, /Path=\//);
+  assert.ok(sub, 'sub cookie is set');
+  assert.match(sub, /Path=\/sub/);
+
+  const both = await request('/sub/check', {
+    headers: { cookie: 'fixture_strict=1; fixture_sub=1' },
+  });
+  assert.equal(both.status, 200);
+  assert.match(both.text(), /fixture_strict present: yes/);
+  assert.match(both.text(), /fixture_sub present: yes/);
+
+  const onlyRoot = await request('/sub/check', { headers: { cookie: 'fixture_strict=1' } });
+  assert.equal(onlyRoot.status, 200);
+  assert.match(onlyRoot.text(), /fixture_strict present: yes/);
+  assert.match(onlyRoot.text(), /fixture_sub present: no/);
+  assert.match(onlyRoot.text(), /Cookies received: fixture_strict=1/);
+});
+
+test('/stream sends 10 chunks 100 ms apart with chunked transfer', async () => {
+  const started = Date.now();
+  let dataEvents = 0;
+  const res = await request('/stream', {
+    onData: () => {
+      dataEvents += 1;
+    },
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(res.status, 200);
+  assert.match(res.headers['content-type'], /^text\/plain/);
+  assert.equal(res.headers['content-length'], undefined);
+  assert.match(res.headers['transfer-encoding'] || '', /chunked/i);
+  const lines = res.text().split('\n').filter(Boolean);
+  assert.equal(lines.length, 10);
+  assert.deepEqual(
+    lines,
+    Array.from({ length: 10 }, (_, i) => `chunk ${i}`),
+  );
+  assert.ok(dataEvents >= 2, `expected multiple data events, got ${dataEvents}`);
+  assert.ok(elapsed >= 700, `expected stream to take ~900 ms, took ${elapsed} ms`);
+});
+
+test('/sse streams 5 events and closes', async () => {
+  const res = await request('/sse');
+  assert.equal(res.status, 200);
+  assert.match(res.headers['content-type'], /^text\/event-stream/);
+  assert.equal(res.headers['cache-control'], 'no-cache');
+  const blocks = res.text().split('\n\n').filter((block) => block.trim().length > 0);
+  assert.equal(blocks.length, 5);
+  blocks.forEach((block, index) => {
+    assert.match(block, new RegExp(`id: ${index + 1}`));
+    assert.match(block, new RegExp(`data: event ${index + 1}`));
+  });
+});
+
+test('/slow delays response headers and validates ms', async () => {
+  const started = Date.now();
+  const res = await request('/slow?ms=150');
+  const elapsed = Date.now() - started;
+  assert.equal(res.status, 200);
+  assert.equal(res.text(), 'slept 150ms\n');
+  assert.ok(elapsed >= 120, `expected delay >= 120 ms, took ${elapsed} ms`);
+
+  for (const bad of ['-1', 'abc', '30001']) {
+    const invalid = await request(`/slow?ms=${bad}`);
+    assert.equal(invalid.status, 400, `ms=${JSON.stringify(bad)} should be rejected`);
+  }
+});
+
+test('/large serves attachment binary with deterministic bytes', async () => {
+  const res = await request('/large?size=4096');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers['content-type'], 'application/octet-stream');
+  assert.equal(res.headers['content-disposition'], 'attachment; filename="fixture.bin"');
+  assert.equal(res.headers['content-length'], '4096');
+  assert.equal(res.body.length, 4096);
+  assertBinaryPattern(res.body);
+
+  const head = await request('/large?size=4096', { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers['content-disposition'], 'attachment; filename="fixture.bin"');
+  assert.equal(head.headers['content-length'], '4096');
+  assert.equal(head.body.length, 0);
+
+  const bad = await request('/large?size=nope');
+  assert.equal(bad.status, 400);
+});
+
+test('/upload serves a multipart form and parses files with sizes and sha256', async () => {
+  const form = await request('/upload');
+  assert.equal(form.status, 200);
+  assert.match(form.text(), /<form[^>]+method="post"[^>]+action="\/upload"[^>]+enctype="multipart\/form-data"/);
+
+  const textContent = Buffer.from('hello upload\n', 'utf8');
+  const binaryContent = Buffer.from([0, 1, 2, 3, 254, 255]);
+  const { boundary, body } = buildMultipart([
+    { name: 'note', data: 'ignored text field' },
+    { name: 'file', filename: 'hello.txt', contentType: 'text/plain', data: textContent },
+    { name: 'file', filename: 'data.bin', contentType: 'application/octet-stream', data: binaryContent },
+  ]);
+  const res = await request('/upload', {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    body,
+  });
+  assert.equal(res.status, 200);
+  assert.match(res.headers['content-type'], /^application\/json/);
+  const data = JSON.parse(res.text());
+  assert.deepEqual(data.files, [
+    {
+      filename: 'hello.txt',
+      size: textContent.length,
+      sha256: crypto.createHash('sha256').update(textContent).digest('hex'),
+    },
+    {
+      filename: 'data.bin',
+      size: binaryContent.length,
+      sha256: crypto.createHash('sha256').update(binaryContent).digest('hex'),
+    },
+  ]);
+
+  const badType = await request('/upload', {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain' },
+    body: 'not multipart',
+  });
+  assert.equal(badType.status, 415);
+
+  const malformed = await request('/upload', {
+    method: 'POST',
+    headers: { 'content-type': 'multipart/form-data; boundary=fixture-boundary-123' },
+    body: '--fixture-boundary-123\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n\r\nabc',
+  });
+  assert.equal(malformed.status, 400);
+});
+
+test('/frames contains same-origin iframe and relative target=_blank link', async () => {
+  const res = await request('/frames');
+  assert.equal(res.status, 200);
+  assert.match(res.headers['content-type'], /^text\/html/);
+  const html = res.text();
+  assert.match(html, /<iframe[^>]+src="\/frame-child"/);
+  assert.match(html, /<a[^>]+href="form"[^>]+target="_blank"/);
+
+  const child = await request('/frame-child');
+  assert.equal(child.status, 200);
+  assert.match(child.headers['content-type'], /^text\/html/);
+  assert.match(child.text(), /Fixture frame child/);
+});
+
+test('/spa pushes history state and fetches /api/echo with custom header and credentials', async () => {
+  const res = await request('/spa');
+  assert.equal(res.status, 200);
+  const html = res.text();
+  assert.match(html, /history\.pushState\(/);
+  assert.match(html, /fetch\('\/api\/echo\?from=spa'/);
+  assert.match(html, /'X-Fixture-Header': 'spa-client'/);
+  assert.match(html, /credentials:\s*'include'/);
+
+  const pushed = await request('/spa/step-1');
+  assert.equal(pushed.status, 200);
+  assert.match(pushed.text(), /history\.pushState\(/);
+});
+
+test('/markup exercises inline script/style, base href, srcset, and CSS import/url', async () => {
+  const res = await request('/markup');
+  assert.equal(res.status, 200);
+  const html = res.text();
+  assert.match(html, /<base href="\/img\/">/);
+  assert.match(html, /<script>[\s\S]*<\/script>/);
+  assert.match(html, /<h1 style="[^"]*url\('\/img\/bg\.svg'\)"/);
+  assert.match(html, /<img[^>]+srcset="logo\.png 1x, bg\.svg 2x"/);
+  assert.match(html, /@import\s+url\("\/theme\.css"\)/);
+  assert.match(html, /url\("\/img\/bg\.svg"\)/);
+});
+
+test('/refresh serves a meta refresh to /', async () => {
+  const res = await request('/refresh');
+  assert.equal(res.status, 200);
+  assert.match(res.headers['content-type'], /^text\/html/);
+  assert.match(res.text(), /<meta http-equiv="refresh" content="0; url=\/">/);
+});
+
+test('/cookie/multi sends multiple Set-Cookie and repeated X-Multi headers', async () => {
+  const res = await request('/cookie/multi');
+  assert.equal(res.status, 200);
+  const cookies = res.headers['set-cookie'];
+  assert.ok(Array.isArray(cookies) && cookies.length === 2);
+  assert.match(cookies[0], /^fixture_one=1;/);
+  assert.match(cookies[1], /^fixture_two=2;/);
+  assert.match(cookies[1], /HttpOnly/);
+  assert.match(cookies[1], /SameSite=Strict/);
+  const multi = [];
+  for (let i = 0; i < res.rawHeaders.length; i += 2) {
+    if (res.rawHeaders[i].toLowerCase() === 'x-multi') multi.push(res.rawHeaders[i + 1]);
+  }
+  assert.deepEqual(multi, ['one', 'two']);
+});
+
+async function withAllowedOrigin(value, fn) {
+  const previous = process.env.FIXTURE_ALLOWED_ORIGIN;
+  if (value === undefined) delete process.env.FIXTURE_ALLOWED_ORIGIN;
+  else process.env.FIXTURE_ALLOWED_ORIGIN = value;
+  try {
+    await fn();
+  } finally {
+    if (previous === undefined) delete process.env.FIXTURE_ALLOWED_ORIGIN;
+    else process.env.FIXTURE_ALLOWED_ORIGIN = previous;
+  }
+}
+
+test('/cors returns no Allow-Origin by default', async () => {
+  await withAllowedOrigin(undefined, async () => {
+    const res = await request('/cors', { headers: { origin: 'http://origin.invalid' } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['access-control-allow-origin'], undefined);
+
+    const preflight = await request('/cors', {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'http://origin.invalid',
+        'access-control-request-method': 'POST',
+      },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers['access-control-allow-origin'], undefined);
+  });
+});
+
+test('/cors allows matching Origin and handles OPTIONS preflight', async () => {
+  await withAllowedOrigin('http://origin.invalid', async () => {
+    const allowed = await request('/cors', {
+      headers: { origin: 'http://origin.invalid' },
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers['access-control-allow-origin'], 'http://origin.invalid');
+    assert.equal(allowed.headers['access-control-allow-credentials'], 'true');
+    assert.equal(JSON.parse(allowed.text()).allowed, true);
+
+    const denied = await request('/cors', {
+      headers: { origin: 'http://other.invalid' },
+    });
+    assert.equal(denied.status, 200);
+    assert.equal(denied.headers['access-control-allow-origin'], undefined);
+    assert.equal(JSON.parse(denied.text()).allowed, false);
+
+    const preflight = await request('/cors', {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'http://origin.invalid',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'X-Fixture-Header',
+      },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers['access-control-allow-origin'], 'http://origin.invalid');
+    assert.match(preflight.headers['access-control-allow-methods'], /POST/);
+    assert.match(preflight.headers['access-control-allow-headers'], /X-Fixture-Header/i);
+  });
 });

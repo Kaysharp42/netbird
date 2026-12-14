@@ -10,12 +10,21 @@ const BINARY_DEFAULT_SIZE = 2 * 1024 * 1024;
 const BINARY_MAX_SIZE = 64 * 1024 * 1024;
 const ECHO_MAX_BODY = 8 * 1024 * 1024;
 const FORM_MAX_BODY = 1 * 1024 * 1024;
+const UPLOAD_MAX_BODY = 16 * 1024 * 1024;
 const WS_MAX_MESSAGE = 16 * 1024 * 1024;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 // Reserved .invalid base used only to parse request URLs, never resolved.
 const BASE_URL = 'http://fixture.invalid';
 const COOKIE_NAME = 'fixture_cookie';
 const COOKIE_VALUE = '1';
+const SESSION_COOKIE = 'fixture_session';
+const STREAM_CHUNKS = 10;
+const STREAM_INTERVAL_MS = 100;
+const SSE_EVENTS = 5;
+const SSE_INTERVAL_MS = 50;
+const SLOW_DEFAULT_MS = 1000;
+const SLOW_MAX_MS = 30000;
+const SUB_COOKIE_NAMES = ['fixture_strict', 'fixture_sub'];
 
 const HOME_HTML = `<!doctype html>
 <html lang="en">
@@ -62,6 +71,147 @@ const HOME_HTML = `<!doctype html>
   }
 })();
 </script>
+</body>
+</html>
+`;
+
+const LOGIN_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture login</title>
+</head>
+<body>
+<h1>Fixture login</h1>
+<form method="post" action="/login">
+  <label for="login-user">User</label>
+  <input id="login-user" name="user" value="fixture-user">
+  <button type="submit">Sign in</button>
+</form>
+<p><a href="/account">Account</a></p>
+<p><a href="/">Back to fixture home</a></p>
+</body>
+</html>
+`;
+
+const UPLOAD_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture upload</title>
+</head>
+<body>
+<h1>Fixture upload</h1>
+<form method="post" action="/upload" enctype="multipart/form-data">
+  <label for="upload-note">Note</label>
+  <input id="upload-note" name="note" value="fixture">
+  <label for="upload-file">Files</label>
+  <input id="upload-file" type="file" name="file" multiple>
+  <button type="submit">Upload</button>
+</form>
+<p><a href="/">Back to fixture home</a></p>
+</body>
+</html>
+`;
+
+const FRAMES_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture frames</title>
+</head>
+<body>
+<h1>Fixture frames</h1>
+<iframe src="/frame-child" title="Fixture frame" width="320" height="120"></iframe>
+<p><a href="form" target="_blank" rel="noopener">Open relative form link in new tab</a></p>
+<p><a href="/">Back to fixture home</a></p>
+</body>
+</html>
+`;
+
+const FRAME_CHILD_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture frame child</title>
+</head>
+<body>
+<h1>Fixture frame child</h1>
+<p>This page is loaded inside an iframe.</p>
+</body>
+</html>
+`;
+
+const SPA_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture SPA</title>
+</head>
+<body>
+<h1>Fixture SPA</h1>
+<button id="spa-next" type="button">Push another history state</button>
+<pre id="spa-result">loading...</pre>
+<script>
+document.getElementById('spa-next').addEventListener('click', () => {
+  history.pushState({ view: 'spa-2' }, '', '/spa/step-2');
+});
+history.pushState({ view: 'spa-1' }, '', '/spa/step-1');
+(async () => {
+  const out = document.getElementById('spa-result');
+  try {
+    const response = await fetch('/api/echo?from=spa', {
+      credentials: 'include',
+      headers: { 'X-Fixture-Header': 'spa-client' },
+    });
+    out.textContent = JSON.stringify(await response.json(), null, 2);
+  } catch (error) {
+    out.textContent = 'fetch failed: ' + error;
+  }
+})();
+</script>
+</body>
+</html>
+`;
+
+const MARKUP_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture markup</title>
+<base href="/img/">
+<style>
+@import url("/theme.css");
+.markup-box {
+  background-image: url("/img/bg.svg");
+  padding: 0.5rem;
+}
+</style>
+</head>
+<body>
+<h1 style="color: #123456; background-image: url('/img/bg.svg')">Markup features</h1>
+<div class="markup-box" style="border: 1px solid #123456">Inline style attribute</div>
+<p>
+  <img src="logo.png" srcset="logo.png 1x, bg.svg 2x" alt="Relative images" width="16" height="16">
+</p>
+<p><a href="../form">Relative link resolved via base</a></p>
+<pre id="inline-result">loading...</pre>
+<script>
+document.getElementById('inline-result').textContent = 'inline script ran';
+</script>
+</body>
+</html>
+`;
+
+const REFRESH_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="0; url=/">
+<title>Refreshing</title>
+</head>
+<body>
+<p>Refreshing to <a href="/">fixture home</a>.</p>
 </body>
 </html>
 `;
@@ -259,6 +409,65 @@ ${detail}
 `;
 }
 
+function encodeSessionUser(user) {
+  return Buffer.from(user, 'utf8').toString('base64url');
+}
+
+function decodeSessionUser(value) {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  let user;
+  try {
+    user = Buffer.from(value, 'base64url').toString('utf8');
+  } catch {
+    return null;
+  }
+  if (user.length === 0 || encodeSessionUser(user) !== value) return null;
+  return user;
+}
+
+function renderAccountPage(user) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture account</title>
+</head>
+<body>
+<h1>Fixture account</h1>
+<p>Signed in as ${escapeHtml(user)}</p>
+<form method="post" action="/logout">
+  <button type="submit">Sign out</button>
+</form>
+<p><a href="/">Back to fixture home</a></p>
+</body>
+</html>
+`;
+}
+
+function renderSubCookiePage(cookies) {
+  const presence = SUB_COOKIE_NAMES.map(
+    (name) => `<p>${name} present: ${cookies.has(name) ? 'yes' : 'no'}</p>`,
+  ).join('\n');
+  const pairs = [...cookies.entries()]
+    .map(([name, value]) => `${escapeHtml(name)}=${escapeHtml(value)}`)
+    .join(', ');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sub cookie check</title>
+</head>
+<body>
+<h1>Sub cookie check</h1>
+${presence}
+<p>Cookies received: ${pairs.length > 0 ? pairs : 'none'}</p>
+<p><a href="/cookie/scoped">Set scoped cookies</a></p>
+<p><a href="/">Back to fixture home</a></p>
+</body>
+</html>
+`;
+}
+
 function normalizeSameOriginPath(raw) {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   if (!raw.startsWith('/') || raw.startsWith('//')) return null;
@@ -278,6 +487,67 @@ function buildBinary(size) {
   const data = Buffer.allocUnsafe(size);
   for (let i = 0; i < size; i++) data[i] = i & 0xff;
   return data;
+}
+
+function resolveBinarySize(rawSize) {
+  if (rawSize === null) return { size: BINARY_DEFAULT_SIZE };
+  if (!/^\d+$/.test(rawSize)) {
+    return { error: 'Invalid size: expected a non-negative integer\n' };
+  }
+  const parsed = Number(rawSize);
+  if (!Number.isSafeInteger(parsed) || parsed > BINARY_MAX_SIZE) {
+    return { error: `Invalid size: maximum is ${BINARY_MAX_SIZE}\n` };
+  }
+  return { size: parsed };
+}
+
+function parseMultipartBoundary(contentType) {
+  const match = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  return match ? match[1] || match[2] : null;
+}
+
+function parseMultipartFiles(body, boundary) {
+  const delimiter = Buffer.from(`--${boundary}`);
+  const nextDelimiter = Buffer.from(`\r\n--${boundary}`);
+  const files = [];
+  let pos = body.indexOf(delimiter);
+  if (pos === -1) return null;
+
+  while (pos !== -1) {
+    let after = pos + delimiter.length;
+    if (body[after] === 0x2d && body[after + 1] === 0x2d) break;
+    if (body[after] !== 0x0d || body[after + 1] !== 0x0a) return null;
+    after += 2;
+
+    const next = body.indexOf(nextDelimiter, after);
+    if (next === -1) return null;
+    const part = body.subarray(after, next);
+    const headerEnd = part.indexOf('\r\n\r\n');
+    if (headerEnd === -1) return null;
+
+    const headerText = part.subarray(0, headerEnd).toString('utf8');
+    const content = part.subarray(headerEnd + 4);
+    const disposition = headerText
+      .split('\r\n')
+      .find((line) => /^content-disposition:/i.test(line));
+    if (!disposition) return null;
+
+    const filenameMatch =
+      /;\s*filename="((?:[^"\\]|\\.)*)"/i.exec(disposition) ||
+      /;\s*filename=([^;\s]+)/i.exec(disposition);
+    if (filenameMatch) {
+      const filename = filenameMatch[1].replace(/\\(.)/g, '$1');
+      if (filename !== '') {
+        files.push({
+          filename,
+          size: content.length,
+          sha256: crypto.createHash('sha256').update(content).digest('hex'),
+        });
+      }
+    }
+    pos = next + 2;
+  }
+  return files;
 }
 
 async function handleRequest(req, res) {
@@ -302,6 +572,53 @@ async function handleRequest(req, res) {
   if (pathname === '/img/bg.svg') {
     if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
     return sendText(res, 200, 'image/svg+xml; charset=utf-8', BG_SVG);
+  }
+
+  if (pathname === '/login') {
+    if (req.method === 'GET' || req.method === 'HEAD') return sendHtml(res, 200, LOGIN_HTML);
+    if (req.method === 'POST') {
+      const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (contentType !== 'application/x-www-form-urlencoded') {
+        return sendText(res, 415, 'text/plain; charset=utf-8', 'Unsupported Media Type: expected application/x-www-form-urlencoded\n');
+      }
+      const body = await readBody(req, FORM_MAX_BODY);
+      const params = new URLSearchParams(body.toString('utf8'));
+      const user = (params.get('user') ?? '').trim();
+      if (user.length === 0) {
+        return sendText(res, 400, 'text/plain; charset=utf-8', 'Invalid login: user must be non-empty\n');
+      }
+      res.writeHead(303, {
+        'Set-Cookie': `${SESSION_COOKIE}=${encodeSessionUser(user)}; HttpOnly; Path=/; SameSite=Lax`,
+        Location: '/account',
+        'Content-Length': '0',
+      });
+      res.end();
+      return;
+    }
+    return methodNotAllowed(res, 'GET, HEAD, POST');
+  }
+
+  if (pathname === '/account') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const user = decodeSessionUser(cookies.get(SESSION_COOKIE));
+    if (user === null) {
+      res.writeHead(302, { Location: '/login', 'Content-Length': '0' });
+      res.end();
+      return;
+    }
+    return sendHtml(res, 200, renderAccountPage(user));
+  }
+
+  if (pathname === '/logout') {
+    if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+    res.writeHead(303, {
+      'Set-Cookie': `${SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`,
+      Location: '/login',
+      'Content-Length': '0',
+    });
+    res.end();
+    return;
   }
 
   if (pathname === '/api/echo') {
@@ -331,25 +648,156 @@ async function handleRequest(req, res) {
     return methodNotAllowed(res, 'GET, HEAD, POST');
   }
 
-  if (pathname === '/binary') {
-    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
-    const rawSize = url.searchParams.get('size');
-    let size = BINARY_DEFAULT_SIZE;
-    if (rawSize !== null) {
-      if (!/^\d+$/.test(rawSize)) {
-        return sendText(res, 400, 'text/plain; charset=utf-8', 'Invalid size: expected a non-negative integer\n');
+  if (pathname === '/upload') {
+    if (req.method === 'GET' || req.method === 'HEAD') return sendHtml(res, 200, UPLOAD_HTML);
+    if (req.method === 'POST') {
+      const contentType = String(req.headers['content-type'] || '');
+      if (!/^multipart\/form-data/i.test(contentType)) {
+        return sendText(res, 415, 'text/plain; charset=utf-8', 'Unsupported Media Type: expected multipart/form-data\n');
       }
-      const parsed = Number(rawSize);
-      if (!Number.isSafeInteger(parsed) || parsed > BINARY_MAX_SIZE) {
-        return sendText(res, 400, 'text/plain; charset=utf-8', `Invalid size: maximum is ${BINARY_MAX_SIZE}\n`);
+      const boundary = parseMultipartBoundary(contentType);
+      if (!boundary) {
+        return sendText(res, 400, 'text/plain; charset=utf-8', 'Invalid multipart form: missing boundary\n');
       }
-      size = parsed;
+      const body = await readBody(req, UPLOAD_MAX_BODY);
+      const files = parseMultipartFiles(body, boundary);
+      if (files === null) {
+        return sendText(res, 400, 'text/plain; charset=utf-8', 'Invalid multipart form body\n');
+      }
+      return sendText(res, 200, 'application/json; charset=utf-8', JSON.stringify({ files }));
     }
+    return methodNotAllowed(res, 'GET, HEAD, POST');
+  }
+
+  if (pathname === '/frames') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    return sendHtml(res, 200, FRAMES_HTML);
+  }
+
+  if (pathname === '/frame-child') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    return sendHtml(res, 200, FRAME_CHILD_HTML);
+  }
+
+  if (pathname === '/spa' || pathname.startsWith('/spa/')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    return sendHtml(res, 200, SPA_HTML);
+  }
+
+  if (pathname === '/markup') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    return sendHtml(res, 200, MARKUP_HTML);
+  }
+
+  if (pathname === '/refresh') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    return sendHtml(res, 200, REFRESH_HTML);
+  }
+
+  if (pathname === '/stream') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
     res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    let index = 0;
+    let timer = null;
+    const stop = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    res.on('close', stop);
+    const sendNext = () => {
+      if (res.destroyed || res.writableEnded) return;
+      res.write(`chunk ${index}\n`);
+      index += 1;
+      if (index >= STREAM_CHUNKS) {
+        res.end();
+        return;
+      }
+      timer = setTimeout(sendNext, STREAM_INTERVAL_MS);
+    };
+    sendNext();
+    return;
+  }
+
+  if (pathname === '/sse') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    let index = 0;
+    let timer = null;
+    const stop = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    res.on('close', stop);
+    const sendEvent = () => {
+      if (res.destroyed || res.writableEnded) return;
+      const id = index + 1;
+      res.write(`id: ${id}\nevent: message\ndata: event ${id}\n\n`);
+      index += 1;
+      if (index >= SSE_EVENTS) {
+        res.end();
+        return;
+      }
+      timer = setTimeout(sendEvent, SSE_INTERVAL_MS);
+    };
+    sendEvent();
+    return;
+  }
+
+  if (pathname === '/slow') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    const rawMs = url.searchParams.get('ms');
+    let ms = SLOW_DEFAULT_MS;
+    if (rawMs !== null) {
+      if (!/^\d+$/.test(rawMs)) {
+        return sendText(res, 400, 'text/plain; charset=utf-8', 'Invalid ms: expected a non-negative integer\n');
+      }
+      ms = Number(rawMs);
+      if (!Number.isSafeInteger(ms) || ms > SLOW_MAX_MS) {
+        return sendText(res, 400, 'text/plain; charset=utf-8', `Invalid ms: maximum is ${SLOW_MAX_MS}\n`);
+      }
+    }
+    const timer = setTimeout(() => {
+      if (res.destroyed) return;
+      sendText(res, 200, 'text/plain; charset=utf-8', `slept ${ms}ms\n`);
+    }, ms);
+    res.on('close', () => clearTimeout(timer));
+    return;
+  }
+
+  if (pathname === '/binary' || pathname === '/large') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    const { size, error } = resolveBinarySize(url.searchParams.get('size'));
+    if (error) {
+      return sendText(res, 400, 'text/plain; charset=utf-8', error);
+    }
+    const headers = {
       'Content-Type': 'application/octet-stream',
       'Content-Length': String(size),
       'Cache-Control': 'no-store',
-    });
+    };
+    if (pathname === '/large') {
+      headers['Content-Disposition'] = 'attachment; filename="fixture.bin"';
+    }
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') {
       res.end();
       return;
@@ -373,6 +821,72 @@ async function handleRequest(req, res) {
     const cookies = parseCookieHeader(req.headers.cookie);
     const present = cookies.has(COOKIE_NAME);
     return sendHtml(res, 200, renderCookiePage(present, cookies.get(COOKIE_NAME)));
+  }
+
+  if (pathname === '/cookie/scoped') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    res.writeHead(302, {
+      'Set-Cookie': [
+        'fixture_strict=1; Path=/; SameSite=Strict',
+        'fixture_sub=1; Path=/sub; SameSite=Lax',
+      ],
+      Location: '/sub/check',
+      'Content-Length': '0',
+    });
+    res.end();
+    return;
+  }
+
+  if (pathname === '/sub/check') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    return sendHtml(res, 200, renderSubCookiePage(parseCookieHeader(req.headers.cookie)));
+  }
+
+  if (pathname === '/cookie/multi') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    return sendText(res, 200, 'text/plain; charset=utf-8', 'Cookies set\n', {
+      'Set-Cookie': [
+        'fixture_one=1; Path=/; SameSite=Lax',
+        'fixture_two=2; Path=/; HttpOnly; SameSite=Strict',
+      ],
+      'X-Multi': ['one', 'two'],
+    });
+  }
+
+  if (pathname === '/cors') {
+    const allowedOrigin = process.env.FIXTURE_ALLOWED_ORIGIN || '';
+    const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const allowed = allowedOrigin !== '' && requestOrigin === allowedOrigin;
+    const corsHeaders = { Vary: 'Origin' };
+    if (allowed) {
+      corsHeaders['Access-Control-Allow-Origin'] = allowedOrigin;
+      corsHeaders['Access-Control-Allow-Credentials'] = 'true';
+    }
+    if (req.method === 'OPTIONS') {
+      if (allowed) {
+        corsHeaders['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+        corsHeaders['Access-Control-Allow-Headers'] =
+          typeof req.headers['access-control-request-headers'] === 'string' &&
+          req.headers['access-control-request-headers'].length > 0
+            ? req.headers['access-control-request-headers']
+            : 'Content-Type, X-Fixture-Header';
+        corsHeaders['Access-Control-Max-Age'] = '600';
+      }
+      res.writeHead(204, corsHeaders);
+      res.end();
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      return methodNotAllowed(res, 'GET, POST, OPTIONS');
+    }
+    const body = await readBody(req, ECHO_MAX_BODY);
+    const payload = {
+      method: req.method,
+      origin: requestOrigin,
+      allowed,
+      body: body.toString('utf8'),
+    };
+    return sendText(res, 200, 'application/json; charset=utf-8', JSON.stringify(payload), corsHeaders);
   }
 
   if (pathname === '/redirect') {
