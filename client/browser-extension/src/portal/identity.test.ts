@@ -50,6 +50,8 @@ test('parseStoredIdentity: absent, valid, and every corrupt shape', () => {
   assert.deepEqual(parseStoredIdentity(undefined), { ok: false, reason: 'absent' })
   assert.deepEqual(parseStoredIdentity(record()), { ok: true, value: record() })
   assert.deepEqual(parseStoredIdentity(record({ email: 'a@example.test' })), { ok: true, value: record({ email: 'a@example.test' }) })
+  const endpoints = ['https://idp.example/token', 'https://login.idp.example/auth']
+  assert.deepEqual(parseStoredIdentity(record({ protectedEndpoints: endpoints })), { ok: true, value: record({ protectedEndpoints: endpoints }) })
 
   const corrupt: unknown[] = [
     null,
@@ -63,6 +65,11 @@ test('parseStoredIdentity: absent, valid, and every corrupt shape', () => {
     { ...record(), kind: 'refresh' },
     { ...record(), kind: undefined },
     { ...record(), email: 5 },
+    { ...record(), protectedEndpoints: 'https://idp.example/token' },
+    { ...record(), protectedEndpoints: [''] },
+    { ...record(), protectedEndpoints: ['https://idp.example/token\u00e9'] },
+    { ...record(), protectedEndpoints: ['x'.repeat(2049)] },
+    { ...record(), protectedEndpoints: Array.from({ length: 17 }, (_, i) => `https://idp${i}.example/token`) },
     { ...record(), identity: undefined },
     { ...record(), identity: { ...id(), sshKey: 1 } },
   ]
@@ -90,6 +97,18 @@ test('resolveIdentity generates and persists an identity on first sign-in, bound
   const r = await resolveIdentity(m.store, async () => generated, { ...ctx, email: 'a@example.test' })
   assert.deepEqual(r, { identity: generated })
   assert.deepEqual(m.data.get(StorageKey.peerIdentity), { v: 1, managementURL: URL, subject: 'sub-1', kind: 'access', email: 'a@example.test', identity: generated })
+})
+
+test('resolveIdentity saves and refreshes protected endpoints for reconnect', async () => {
+  const m = memoryStore()
+  const endpoints = ['https://idp.example/token', 'https://login.idp.example/auth']
+  await resolveIdentity(m.store, async () => id('C'), { ...ctx, protectedEndpoints: endpoints })
+  assert.deepEqual((m.data.get(StorageKey.peerIdentity) as StoredIdentity).protectedEndpoints, endpoints)
+
+  const next = ['https://idp2.example/token']
+  await resolveIdentity(m.store, async () => id('D'), { ...ctx, protectedEndpoints: next })
+  assert.deepEqual((m.data.get(StorageKey.peerIdentity) as StoredIdentity).protectedEndpoints, next)
+  assert.deepEqual((m.data.get(StorageKey.peerIdentity) as StoredIdentity).identity, id('C'))
 })
 
 test('resolveIdentity reuses the stored identity without generating a new one', async () => {

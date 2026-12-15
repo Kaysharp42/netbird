@@ -227,6 +227,13 @@ export function parseSSOFlow(raw: unknown): SSOFlow {
   }
 }
 
+/** Endpoints from the validated flow to persist and seed on reconnect (bounded and printable ASCII). */
+export function protectedEndpoints(flow: SSOFlow): string[] {
+  return [flow.tokenEndpoint, flow.authorizationEndpoint, flow.deviceAuthEndpoint]
+    .filter((endpoint) => typeof endpoint === 'string' && endpoint.length > 0 && endpoint.length <= 2048 && /^[\x21-\x7e]+$/.test(endpoint))
+    .slice(0, 16)
+}
+
 /**
  * Exact host permission patterns the flow's fetches need (TM-33, TM-42): the
  * token endpoint, plus the device authorization endpoint for the device flow.

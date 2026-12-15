@@ -12,6 +12,7 @@ import {
   isBusy,
   isLoginRequired,
   parseSSOFlow,
+  protectedEndpoints,
   reduce,
   requiredOrigins,
   type SignInEvent,
@@ -174,6 +175,12 @@ test('parseSSOFlow returns a fresh object and rejects malformed results', () => 
   for (const bad of [null, 'x', 1, {}, { ...flow(), kind: 'other' }, { ...flow(), clientID: 3 }, { ...flow(), useIDToken: 'yes' }, { ...flow(), loginFlag: '0' }]) {
     assert.throws(() => parseSSOFlow(bad), OAuthError)
   }
+})
+
+test('protectedEndpoints keeps non-empty printable flow URLs for reconnect', () => {
+  const device = flow({ kind: 'device', authorizationEndpoint: '', deviceAuthEndpoint: 'https://device.idp.example/code', tokenEndpoint: 'https://login.idp.example:8443/token' })
+  assert.deepEqual(protectedEndpoints(device), ['https://login.idp.example:8443/token', 'https://device.idp.example/code'])
+  assert.deepEqual(protectedEndpoints(flow({ authorizationEndpoint: '', tokenEndpoint: 'https://idp.example/tok\u00e9n' })), [])
 })
 
 test('requiredOrigins asks for exact origins: token for PKCE, device and token for the device flow', () => {

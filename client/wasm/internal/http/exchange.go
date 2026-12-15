@@ -163,8 +163,9 @@ func newRequest(method, raw string, fields []field, data []byte) (*http.Request,
 // transfer encoding. Never retain body bytes in the header buffer.
 type wireConn struct {
 	net.Conn
-	head  []byte
-	ready bool
+	head   []byte
+	ready  bool
+	noBody bool
 }
 
 func (c *wireConn) Read(p []byte) (int, error) {
@@ -183,10 +184,7 @@ func (c *wireConn) Read(p []byte) (int, error) {
 		if !bytes.HasSuffix(c.head, []byte("\r\n\r\n")) {
 			continue
 		}
-		status, rest, _ := strings.Cut(string(c.head), "\r\n")
-		if reason := checkFields(rest); reason != "" {
-			return 0, failure{reason, headers}
-		}
+		status, fields, _ := strings.Cut(string(c.head), "\r\n")
 		if !printable(status) {
 			return 0, failure{protocol, headers}
 		}
@@ -204,6 +202,10 @@ func (c *wireConn) Read(p []byte) (int, error) {
 		if len(codePart) != 3 || !digits(codePart) {
 			return 0, failure{protocol, headers}
 		}
+		noBody := c.noBody || codePart == "204" || codePart == "205" || codePart == "304"
+		if reason := checkFields(fields, noBody); reason != "" {
+			return 0, failure{reason, headers}
+		}
 		c.head = nil
 		if codePart[0] == '1' && codePart != "101" {
 			continue
@@ -217,7 +219,7 @@ func (c *wireConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func checkFields(raw string) code {
+func checkFields(raw string, noBody bool) code {
 	var length, transfer bool
 	count := 0
 	for line := range strings.SplitSeq(raw, "\r\n") {
@@ -238,6 +240,13 @@ func checkFields(raw string) code {
 			if length || transfer || !digits(v) {
 				return protocol
 			}
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return protocol
+			}
+			if !noBody && n > maxBody {
+				return large
+			}
 			length = true
 		case "transfer-encoding":
 			if length || transfer || !strings.EqualFold(v, "chunked") {
@@ -252,6 +261,57 @@ func checkFields(raw string) code {
 }
 
 type dialFunc func(context.Context, string) (net.Conn, error)
+
+// portalRootCAs is the WASM trust store. WASM has no system root store, so
+// only the embedded ISRG (Let's Encrypt) roots are trusted. Certificates from
+// other public CAs or internal/private CAs fail closed with tlsCode;
+// supporting a private CA needs a separately reviewed explicit opt-in.
+var portalRootCAs = embeddedroots.Get
+
+func isFramingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, part := range []string{
+		"malformed http",
+		"invalid header",
+		"bad header",
+		"invalid content-length",
+		"bad content-length",
+		"too many transfer encodings",
+		"malformed chunk",
+		"invalid chunk",
+		"chunked encoding",
+		"unexpected eof",
+	} {
+		if strings.Contains(msg, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func exchangeError(err error) failure {
+	var f failure
+	if errors.As(err, &f) {
+		return f
+	}
+	if strings.Contains(err.Error(), "response headers exceeded") {
+		return failure{large, headers}
+	}
+	if isFramingError(err) {
+		return failure{protocol, headers}
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return failure{timeout, headers}
+	}
+	return failure{network, headers}
+}
 
 func exchange(ctx context.Context, due time.Time, t *http.Transport, connect dialFunc, req *http.Request, report func(phase)) (*http.Response, failure) {
 	// Transport detaches dial cancellation from the request for connection
@@ -275,11 +335,10 @@ func exchange(ctx context.Context, due time.Time, t *http.Transport, connect dia
 			}
 		}
 		if req.URL.Scheme == "https" {
-			// WASM has no system root store.
 			secure := tls.Client(conn, &tls.Config{
 				ServerName: req.URL.Hostname(),
 				MinVersion: tls.VersionTLS12,
-				RootCAs:    embeddedroots.Get(),
+				RootCAs:    portalRootCAs(),
 			})
 			if err := secure.HandshakeContext(dialCtx); err != nil {
 				closeQuietly(conn)
@@ -290,7 +349,7 @@ func exchange(ctx context.Context, due time.Time, t *http.Transport, connect dia
 		if report != nil {
 			report(headers)
 		}
-		return &wireConn{Conn: conn}, nil
+		return &wireConn{Conn: conn, noBody: req.Method == "HEAD"}, nil
 	}
 	t.DialContext, t.DialTLSContext = open, open
 	t.Proxy = nil
@@ -298,18 +357,7 @@ func exchange(ctx context.Context, due time.Time, t *http.Transport, connect dia
 	t.MaxResponseHeaderBytes = maxHeaders
 	resp, err := t.RoundTrip(req.WithContext(ctx))
 	if err != nil {
-		var f failure
-		if errors.As(err, &f) {
-			return nil, f
-		}
-		if strings.Contains(err.Error(), "response headers exceeded") {
-			return nil, failure{large, headers}
-		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return nil, failure{timeout, headers}
-		}
-		return nil, failure{network, headers}
+		return nil, exchangeError(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 599 {
 		return resp, failure{protocol, headers}

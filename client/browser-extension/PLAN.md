@@ -718,6 +718,10 @@ means, and dependencies. Task IDs are grouped by milestone.
 5. **Session policy.** SSO login expiration configured on the management
    account, and whether Entra issues refresh tokens for the NetBird client
    scope. Determines how often interactive re-login is required.
+6. **TLS trust for internal sites.** The WASM client ships only the embedded
+   ISRG (Let's Encrypt) roots. Internal apps using a private CA need a reviewed
+   explicit trust option; until then HTTPS sites with other chains fail closed.
+   See `docs/portal-protocol.md` "TLS trust".
 
 ## Development testing without the private domain
 

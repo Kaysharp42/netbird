@@ -22,6 +22,8 @@ export interface ConnectConfig {
   credential?: Credential
   /** Persisted peer keys; may accompany a JWT or setup key. */
   identity?: NetBirdIdentity
+  /** Saved IdP/control endpoints protected from portal HTTP dials. */
+  protectedEndpoints?: string[]
 }
 
 export type ClientState = 'idle' | 'connecting' | 'connected' | 'stopping' | 'failed'
@@ -98,7 +100,7 @@ export class PortalClient {
       return fail('already_started', `Cannot connect while ${this.current}`)
     }
     const managementURL = config.managementURL.trim()
-    const { credential, identity } = config
+    const { credential, identity, protectedEndpoints } = config
     const secret = credential?.value.trim() ?? ''
     // Go falls back to its built-in default server for an empty URL, which must never happen here.
     if (managementURL === '') return fail('invalid_argument', 'Management URL is not configured')
@@ -110,6 +112,7 @@ export class PortalClient {
       deviceName: config.deviceName,
       ...(credential === undefined ? {} : credential.kind === 'jwt' ? { jwtToken: secret } : { setupKey: secret }),
       ...(identity === undefined ? {} : { identity }),
+      ...(protectedEndpoints === undefined || protectedEndpoints.length === 0 ? {} : { protectedEndpoints }),
     }
     // Go errors name fields, not values, but never let a key or token reach the UI.
     const secrets = identity === undefined ? [secret] : [secret, identity.wireguardKey, identity.authKey, identity.sshKey]

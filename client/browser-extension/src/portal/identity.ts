@@ -17,6 +17,8 @@ export interface StoredIdentity {
   kind: TokenKind
   /** Display only. */
   email?: string
+  /** IdP/control endpoints last learned from getSSOFlow; seeded on reconnect. Not secret. */
+  protectedEndpoints?: string[]
   identity: NetBirdIdentity
 }
 
@@ -36,6 +38,7 @@ export const chromeLocalStore: KeyValueStore = {
 }
 
 const MAX_TEXT = 2048
+export const MAX_PROTECTED_ENDPOINTS = 16
 const MAX_PEM = 16 * 1024
 // 32 bytes, standard base64 with padding: the WireGuard key and the Ed25519 seed.
 const KEY_32_BYTES = /^[A-Za-z0-9+/]{43}=$/
@@ -47,6 +50,17 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 function boundedText(v: unknown): string | undefined {
   return typeof v === 'string' && v !== '' && v.length <= MAX_TEXT ? v : undefined
+}
+
+function parseProtectedEndpoints(v: unknown): string[] | undefined {
+  if (!Array.isArray(v) || v.length > MAX_PROTECTED_ENDPOINTS) return undefined
+  const endpoints: string[] = []
+  for (const item of v) {
+    if (typeof item !== 'string' || item.length === 0 || item.length > MAX_TEXT) return undefined
+    if (/[^\x21-\x7e]/.test(item)) return undefined
+    endpoints.push(item)
+  }
+  return endpoints
 }
 
 /** Shape check only; Go's Identity.Validate parses the keys themselves. Returns a fresh object. */
@@ -73,6 +87,11 @@ export function parseStoredIdentity(raw: unknown): ParsedIdentity {
     const email = boundedText(raw.email)
     if (email === undefined) return { ok: false, reason: 'corrupt' }
     value.email = email
+  }
+  if (raw.protectedEndpoints !== undefined) {
+    const endpoints = parseProtectedEndpoints(raw.protectedEndpoints)
+    if (endpoints === undefined) return { ok: false, reason: 'corrupt' }
+    if (endpoints.length > 0) value.protectedEndpoints = endpoints
   }
   return { ok: true, value }
 }
@@ -157,12 +176,22 @@ export interface ResolvedIdentity {
 export async function resolveIdentity(
   store: KeyValueStore,
   generate: () => Promise<unknown>,
-  ctx: SignInContext & { email?: string },
+  ctx: SignInContext & { email?: string; protectedEndpoints?: string[] },
 ): Promise<ResolvedIdentity> {
   const decision = decideIdentity(await store.get(StorageKey.peerIdentity), ctx)
   if (decision.action === 'reuse') {
     const { record } = decision
-    if (ctx.email !== undefined && ctx.email !== record.email) await store.set(StorageKey.peerIdentity, { ...record, email: ctx.email })
+    let changed = false
+    const next = { ...record }
+    if (ctx.email !== undefined && ctx.email !== record.email) {
+      next.email = ctx.email
+      changed = true
+    }
+    if (ctx.protectedEndpoints?.length && !sameEndpoints(ctx.protectedEndpoints, record.protectedEndpoints)) {
+      next.protectedEndpoints = [...ctx.protectedEndpoints]
+      changed = true
+    }
+    if (changed) await store.set(StorageKey.peerIdentity, next)
     return { identity: record.identity }
   }
 
@@ -171,6 +200,11 @@ export async function resolveIdentity(
   if (identity === undefined) throw new Error('The NetBird runtime returned an unusable device identity')
   const record: StoredIdentity = { v: 1, managementURL: ctx.managementURL, subject: ctx.subject, kind: ctx.kind, identity }
   if (ctx.email !== undefined && ctx.email.length <= MAX_TEXT) record.email = ctx.email
+  if (ctx.protectedEndpoints?.length) record.protectedEndpoints = [...ctx.protectedEndpoints]
   await store.set(StorageKey.peerIdentity, record)
   return decision.reason === 'none' ? { identity } : { identity, notice: WIPE_NOTICES[decision.reason] }
+}
+
+function sameEndpoints(a: string[], b: string[] | undefined): boolean {
+  return b !== undefined && a.length === b.length && a.every((value, i) => value === b[i])
 }

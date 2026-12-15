@@ -463,14 +463,16 @@ test('PKCE sign-in: generates and stores an identity, starts the client with the
 
   assert.deepEqual(h.ssoCalls, [{ managementURL: MGMT, forceDevice: false }])
   assert.equal(h.connects.length, 1)
+  const protectedEndpoints = ['https://idp.example/token', 'https://idp.example/authorize']
   assert.deepEqual(h.connects[0], {
     managementURL: MGMT,
     deviceName: 'Test Device',
     credential: { kind: 'jwt', value: JWT },
     identity: identity('C'),
+    protectedEndpoints,
   })
   const record = h.mem.data.get(StorageKey.peerIdentity) as StoredIdentity
-  assert.deepEqual(record, { v: 1, managementURL: MGMT, subject: 'sub-1', kind: 'access', email: 'a@example.test', identity: identity('C') })
+  assert.deepEqual(record, { v: 1, managementURL: MGMT, subject: 'sub-1', kind: 'access', email: 'a@example.test', protectedEndpoints, identity: identity('C') })
   assert.deepEqual(
     h.states.map((s) => s.kind),
     ['ready', 'fetching-flow', 'pkce', 'starting-client', 'connected'],
@@ -699,6 +701,15 @@ test('reconnect starts with the saved identity and no credential', async () => {
   assert.equal(h.ssoCalls.length, 0)
   const state = h.state()
   assert.equal(state.kind === 'connected' && state.email, 'a@example.test')
+})
+
+test('reconnect seeds the protected endpoints saved at sign-in', async () => {
+  const protectedEndpoints = ['https://idp.example/token', 'https://login.idp.example/auth']
+  const h = harness({ [StorageKey.peerIdentity]: stored({ protectedEndpoints }) })
+  await h.controller.setConfig(config())
+  await h.controller.reconnect()
+  assert.deepEqual(h.connects, [{ managementURL: MGMT, deviceName: 'Test Device', identity: identity('A'), protectedEndpoints }])
+  assert.equal(h.ssoCalls.length, 0)
 })
 
 test('reconnect refused as login-required falls back to sign-in and keeps the identity', async () => {

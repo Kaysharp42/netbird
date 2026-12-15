@@ -10,9 +10,10 @@ import (
 )
 
 var (
-	promise    = js.Global().Get("Promise")
-	object     = js.Global().Get("Object")
-	uint8Array = js.Global().Get("Uint8Array")
+	promise     = js.Global().Get("Promise")
+	object      = js.Global().Get("Object")
+	uint8Array  = js.Global().Get("Uint8Array")
+	printableJS = js.Global().Get("RegExp").New("^[\\x20-\\x7e]*$")
 )
 
 func (f failure) value() any {
@@ -72,6 +73,11 @@ func text(v js.Value, max int) (string, code) {
 	}
 	if object.Invoke(v).Length() > max {
 		return "", large
+	}
+	// Validate in JS before String copies UTF-16 into a Go string: only ASCII
+	// printable strings keep length equal to the byte cap.
+	if !printableJS.Call("test", v).Bool() {
+		return "", invalid
 	}
 	return v.String(), ""
 }

@@ -4,8 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -206,6 +214,8 @@ func TestFraming(t *testing.T) {
 		want     failure
 	}{
 		{"Content-Length: 67108865\r\n\r\n", failure{large, headers}},
+		{"Content-Length: 18446744073709551616\r\n\r\n", failure{protocol, headers}},
+		{"Content-Length: 999999999999999999999999\r\n\r\n", failure{protocol, headers}},
 		{"Content-Length: 1\r\nContent-Length: 1\r\n\r\nx", failure{protocol, headers}},
 		{"Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", failure{protocol, headers}},
 		{"Trailer: Foo\r\n\r\n", failure{unsupported, headers}},
@@ -243,37 +253,225 @@ func TestFraming(t *testing.T) {
 }
 
 func TestPinnedDestination(t *testing.T) {
-	for _, host := range []string{"localhost", "a.localhost", "127.1", "2130706433", "0177.0.0.1", "0x7f000001", "[::ffff:127.0.0.1]", "[::1]", "[::]", "[fe80::1]", "[ff02::1]", "0.0.0.0", "255.255.255.255", "224.0.0.1", "169.254.169.254", "100.100.100.200", "[fd00:ec2::254]", "app.test.", "@app.test", "app.test:0", "app.test:65536", "app.test\\@example.test", "app.test/%zz"} {
+	for _, host := range []string{"localhost", "a.localhost", "127.1", "2130706433", "0177.0.0.1", "0x7f000001", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::ffff:a9fe:a9fe]", "[::ffff:192.0.2.1]", "[::ffff:0a00:1]", "[0:0:0:0:0:ffff:c000:201]", "[::1]", "[::]", "[fe80::1]", "[ff02::1]", "0.0.0.0", "255.255.255.255", "224.0.0.1", "169.254.169.254", "100.100.100.200", "[fd00:ec2::254]", "app.test.", "@app.test", "app.test:0", "app.test:65536", "app.test\\@example.test", "app.test/%zz"} {
 		_, reason := newRequest("GET", "http://"+host+"/", nil, nil)
 		require.Equal(t, blocked, reason, host)
 	}
-	for _, ip := range []string{"10.0.0.1", "100.64.0.2", "192.168.1.1", "fd00::1"} {
+	for _, host := range []string{"[::ffff:c000:201]", "[::ffff:a00:1]"} {
+		_, reason := newRequest("GET", "http://"+host+"/", nil, nil)
+		require.Empty(t, reason, host)
+	}
+	for _, ip := range []string{"10.0.0.1", "100.64.0.2", "192.168.1.1", "fd00::1", "::ffff:10.0.0.1", "::ffff:c000:201"} {
 		require.True(t, allowedIP(netip.MustParseAddr(ip)), ip)
 	}
-	for _, ip := range []string{"0.0.0.0", "127.0.0.1", "169.254.1.1", "224.0.0.1", "255.255.255.255", "100.100.100.200", "::", "::1", "fe80::1", "ff02::1", "fd00:ec2::254"} {
+	for _, ip := range []string{"0.0.0.0", "127.0.0.1", "169.254.1.1", "224.0.0.1", "255.255.255.255", "100.100.100.200", "::", "::1", "fe80::1", "ff02::1", "fd00:ec2::254", "::ffff:7f00:1", "::ffff:a9fe:a9fe"} {
 		require.False(t, allowedIP(netip.MustParseAddr(ip)), ip)
 	}
 	var dials []netip.AddrPort
-	var lookups int
-	answers := []string{"192.0.2.1", "::ffff:127.0.0.1"}
+	answers := map[string][]string{
+		"control.test": {"192.0.2.2"},
+		"alias.test":   {"192.0.2.2"},
+		"app.test":     {"192.0.2.1", "::ffff:127.0.0.1"},
+	}
 	r := route{
-		deny:   map[string]bool{"192.0.2.2": true, "control.test": true},
-		lookup: func(context.Context, string) ([]string, error) { lookups++; return answers, nil },
+		deny: map[string]bool{"control.test": true},
+		lookup: func(_ context.Context, host string) ([]string, error) {
+			return answers[host], nil
+		},
 		connect: func(_ context.Context, a netip.AddrPort) (net.Conn, error) {
 			dials = append(dials, a)
 			return nil, errOffline
 		},
 	}
-	for _, addr := range []string{"control.test:80", "192.0.2.2:80", "app.test:80"} {
+	for _, addr := range []string{"control.test:80", "192.0.2.2:80", "alias.test:80", "app.test:80"} {
 		_, err := r.dial(t.Context(), addr)
-		require.ErrorIs(t, err, errBlocked)
+		require.ErrorIs(t, err, errBlocked, addr)
 	}
 	require.Empty(t, dials)
-	answers = []string{"::ffff:192.0.2.1"}
+	answers["app.test"] = []string{"::ffff:192.0.2.1"}
 	_, err := r.dial(t.Context(), "app.test:443")
 	require.ErrorIs(t, err, errOffline)
-	require.Equal(t, 2, lookups)
 	require.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:443")}, dials)
+}
+
+func TestProtectedResolutionFailClosed(t *testing.T) {
+	var dials []netip.AddrPort
+	r := route{
+		deny:   map[string]bool{"control.test": true},
+		lookup: func(context.Context, string) ([]string, error) { return nil, errors.New("resolver unavailable") },
+		connect: func(_ context.Context, a netip.AddrPort) (net.Conn, error) {
+			dials = append(dials, a)
+			return nil, errOffline
+		},
+	}
+	_, err := r.dial(t.Context(), "app.test:80")
+	require.ErrorIs(t, err, errBlocked)
+	r.lookup = func(_ context.Context, host string) ([]string, error) {
+		if host == "control.test" {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		return []string{"192.0.2.1"}, nil
+	}
+	_, err = r.dial(t.Context(), "app.test:443")
+	require.ErrorIs(t, err, errOffline)
+	require.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:443")}, dials)
+}
+
+func TestExchangeErrorClassification(t *testing.T) {
+	require.Equal(t, failure{protocol, headers}, exchangeError(io.ErrUnexpectedEOF))
+	require.Equal(t, failure{protocol, headers}, exchangeError(errors.New("net/http: HTTP/1.x transport connection broken: malformed HTTP response \"x\"")))
+	require.Equal(t, failure{protocol, headers}, exchangeError(errors.New("net/http: HTTP/1.x transport connection broken: invalid Content-Length")))
+	require.Equal(t, failure{network, headers}, exchangeError(errors.New("connection reset by peer")))
+}
+
+func TestHeaderAndIdleTimeouts(t *testing.T) {
+	t.Run("headers", func(t *testing.T) {
+		block := make(chan struct{})
+		t.Cleanup(func() { close(block) })
+		s := fixture(t, func(net.Conn, *http.Request) { <-block })
+		s.headerWait = 25 * time.Millisecond
+		_, f := openTest(t, s, 1, "GET", nil)
+		require.Equal(t, failure{timeout, headers}, f)
+	})
+	t.Run("idle between pulls", func(t *testing.T) {
+		block := make(chan struct{})
+		t.Cleanup(func() { close(block) })
+		s := fixture(t, func(conn net.Conn, _ *http.Request) {
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")
+			<-block
+		})
+		s.idleWait = 25 * time.Millisecond
+		_, f := openTest(t, s, 1, "GET", nil)
+		require.Empty(t, f)
+		p, f := readTest(t, s, 1)
+		require.Empty(t, f)
+		require.Equal(t, "abc", string(p.data))
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return len(s.active) == 0
+		}, time.Second, time.Millisecond)
+		_, f = s.pull(1)
+		require.Equal(t, failure{timeout, body}, f)
+	})
+}
+
+func TestTLSHostVerificationAndSNI(t *testing.T) {
+	pool, cert := testCertificate(t, "app.test")
+	old := portalRootCAs
+	portalRootCAs = func() *x509.CertPool { return pool }
+	t.Cleanup(func() { portalRootCAs = old })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { closeQuietly(ln) })
+	seen := make(chan [2]string, 1)
+	go func() {
+		raw, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer closeQuietly(raw)
+		secure := tls.Server(raw, &tls.Config{Certificates: []tls.Certificate{*cert}})
+		if err := secure.HandshakeContext(t.Context()); err != nil {
+			return
+		}
+		req, err := http.ReadRequest(bufio.NewReader(secure))
+		if err != nil {
+			return
+		}
+		seen <- [2]string{secure.ConnectionState().ServerName, req.Host}
+		_, _ = io.WriteString(secure, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+	}()
+	s := &streams{transport: func() *http.Transport { return &http.Transport{} }}
+	s.connect = func(_ context.Context, address string) (net.Conn, error) {
+		if address != "app.test:443" {
+			t.Errorf("unexpected dial: %s", address)
+			return nil, errBlocked
+		}
+		return net.Dial("tcp", ln.Addr().String())
+	}
+	t.Cleanup(s.stop)
+	req, reason := newRequest("GET", "https://app.test/", nil, nil)
+	require.Empty(t, reason)
+	o, f := s.reserve(1, time.Now().Add(time.Second))
+	require.Empty(t, f)
+	resp, f := o.open(req)
+	require.Empty(t, f)
+	require.Equal(t, 200, resp.StatusCode)
+	require.Equal(t, [2]string{"app.test", "app.test"}, <-seen)
+}
+
+func testCertificate(t *testing.T, host string) (*x509.CertPool, *tls.Certificate) {
+	t.Helper()
+	now := time.Now()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Portal test CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	ca, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: host},
+		DNSNames:     []string{host},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, ca, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+	return pool, &tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
+}
+
+func TestTLSRejectsWrongHostname(t *testing.T) {
+	pool, cert := testCertificate(t, "app.test")
+	old := portalRootCAs
+	portalRootCAs = func() *x509.CertPool { return pool }
+	t.Cleanup(func() { portalRootCAs = old })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { closeQuietly(ln) })
+	go func() {
+		raw, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer closeQuietly(raw)
+		secure := tls.Server(raw, &tls.Config{Certificates: []tls.Certificate{*cert}})
+		_ = secure.HandshakeContext(t.Context())
+	}()
+	s := &streams{transport: func() *http.Transport { return &http.Transport{} }}
+	s.connect = func(_ context.Context, address string) (net.Conn, error) {
+		if address != "other.test:443" {
+			t.Errorf("unexpected dial: %s", address)
+			return nil, errBlocked
+		}
+		return net.Dial("tcp", ln.Addr().String())
+	}
+	t.Cleanup(s.stop)
+	req, reason := newRequest("GET", "https://other.test/", nil, nil)
+	require.Empty(t, reason)
+	o, f := s.reserve(1, time.Now().Add(time.Second))
+	require.Empty(t, f)
+	_, f = o.open(req)
+	require.Equal(t, failure{tlsCode, dial}, f)
 }
 
 func TestResponseLimit(t *testing.T) {
@@ -358,6 +556,7 @@ func TestNoBodyStatus(t *testing.T) {
 		response string
 	}{
 		{"head", "HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"},
+		{"head large", "HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n"},
 		{"204", "GET", "HTTP/1.1 204 No Content\r\n\r\n"},
 		{"205", "GET", "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"},
 		{"304", "GET", "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n"},

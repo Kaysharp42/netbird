@@ -17,6 +17,8 @@ export interface NetBirdClientOptions {
   privateKey?: string
   /** Persisted peer keys. May be combined with jwtToken or setupKey, or used alone for an already registered peer (sso_js.go parseIdentity). */
   identity?: NetBirdIdentity
+  /** Saved IdP/control endpoints protected from portal HTTP dials (main.go parseProtectedEndpoints). */
+  protectedEndpoints?: string[]
   /** logrus level name. Go defaults to "warn". */
   logLevel?: string
   /** Must be a boolean: any other type rejects (main.go:116-126). */

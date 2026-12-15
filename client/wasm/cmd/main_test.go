@@ -102,6 +102,39 @@ func TestParseClientOptionsIdentity(t *testing.T) {
 	}
 }
 
+func TestParseProtectedEndpoints(t *testing.T) {
+	for _, absent := range []any{nil, js.Undefined()} {
+		obj := newJSObject(map[string]any{"protectedEndpoints": absent})
+		if endpoints, err := parseProtectedEndpoints(obj); err != nil || endpoints != nil {
+			t.Errorf("absent endpoints: %v, %v", endpoints, err)
+		}
+	}
+
+	obj := newJSObject(map[string]any{"protectedEndpoints": []any{"https://idp.example/token", "https://login.idp.example/auth"}})
+	endpoints, err := parseProtectedEndpoints(obj)
+	if err != nil || len(endpoints) != 2 || endpoints[0] != "https://idp.example/token" {
+		t.Errorf("endpoints = %v, %v", endpoints, err)
+	}
+
+	if endpoints, err := parseProtectedEndpoints(newJSObject(map[string]any{"protectedEndpoints": []any{}})); err != nil || len(endpoints) != 0 {
+		t.Errorf("empty array: %v, %v", endpoints, err)
+	}
+
+	for name, value := range map[string]any{
+		"not an array": "https://idp.example/token",
+		"non-string":   []any{5},
+		"empty item":   []any{""},
+		"non-ascii":    []any{"https://idp.example/t\u00e9ken"},
+		"control":      []any{"https://idp.example/\n"},
+		"too long":     []any{strings.Repeat("a", maxProtectedEndpointLen+1)},
+		"too many":     make([]any, maxProtectedEndpoints+1),
+	} {
+		if _, err := parseProtectedEndpoints(newJSObject(map[string]any{"protectedEndpoints": value})); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
 // A credential without a management URL would be sent to the built-in cloud default.
 func TestParseClientOptionsRequiresManagementURL(t *testing.T) {
 	obj, _ := identityObject(t)

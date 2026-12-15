@@ -21,6 +21,7 @@ import {
   isBusy,
   isLoginRequired,
   parseSSOFlow,
+  protectedEndpoints,
   reduce,
   requiredOrigins,
   type SignInEvent,
@@ -276,12 +277,14 @@ export class SignInController {
 
   private async startWithToken(url: string, flow: SSOFlow, result: AuthResult, run: AbortController): Promise<void> {
     const tokenKind: TokenKind = flow.useIDToken ? 'id' : 'access'
+    const endpoints = protectedEndpoints(flow)
     // Wipes a mismatched identity (TM-37) before any client exists.
     const resolve = () => resolveIdentity(this.deps.store, this.deps.generateIdentity, {
       managementURL: url,
       kind: tokenKind,
       subject: result.subject,
       email: result.email,
+      protectedEndpoints: endpoints,
     })
     const store = this.deps.sessions?.store
     const resolved = store ? await store.lock(async () => {
@@ -299,6 +302,7 @@ export class SignInController {
       deviceName: this.connectedDeviceName,
       credential: { kind: 'jwt', value: result.jwt },
       identity: resolved.identity,
+      ...(endpoints.length > 0 ? { protectedEndpoints: endpoints } : {}),
     })
     if (run.signal.aborted) {
       await this.deps.client.disconnect()
@@ -336,7 +340,13 @@ export class SignInController {
       }
       this.owner = stored.value
       this.connectedDeviceName = this.config.deviceName
-      const result = await this.deps.client.connect({ managementURL: url, deviceName: this.connectedDeviceName, identity: stored.value.identity })
+      const endpoints = stored.value.protectedEndpoints
+      const result = await this.deps.client.connect({
+        managementURL: url,
+        deviceName: this.connectedDeviceName,
+        identity: stored.value.identity,
+        ...(endpoints && endpoints.length > 0 ? { protectedEndpoints: endpoints } : {}),
+      })
       if (run.signal.aborted) {
         await this.deps.client.disconnect()
         return

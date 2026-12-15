@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"syscall/js"
 	"testing"
 	"time"
@@ -104,7 +105,34 @@ func TestBridgeInputs(t *testing.T) {
 		require.Empty(t, reason)
 		require.Equal(t, v.IsNull(), req.Body == nil)
 	}
+	for name, over := range map[string]map[string]any{
+		"non-ascii value":  {"headers": []any{[]any{"accept", "\u00e9"}}},
+		"non-ascii name":   {"headers": []any{[]any{"accept\u00e9", "x"}}},
+		"control value":    {"headers": []any{[]any{"accept", "a\nb"}}},
+		"non-ascii url":    {"url": "http://app.test/\u00e9"},
+		"non-ascii method": {"method": "G\u00c9T"},
+	} {
+		fields := map[string]any{
+			"id": 7, "method": "GET", "url": "http://app.test/", "timeoutMs": 3000,
+			"headers": []any{}, "body": js.Null(),
+		}
+		for k, val := range over {
+			fields[k] = val
+		}
+		_, _, _, reason := snapshot([]js.Value{js.ValueOf(fields)})
+		require.Equal(t, invalid, reason, name)
+	}
 	_, _, _, reason := snapshot([]js.Value{js.ValueOf(map[string]any{
+		"id": 8, "method": "GET", "url": "http://app.test/", "timeoutMs": 3000,
+		"headers": []any{[]any{"accept", strings.Repeat("a", maxValue+1)}}, "body": js.Null(),
+	})})
+	require.Equal(t, large, reason)
+	_, _, _, reason = snapshot([]js.Value{js.ValueOf(map[string]any{
+		"id": 9, "method": "GET", "url": "http://app.test/", "timeoutMs": 3000,
+		"headers": []any{[]any{"accept", strings.Repeat("\u00e9", maxValue)}}, "body": js.Null(),
+	})})
+	require.Equal(t, invalid, reason, "non-ASCII bytes must not fit the ASCII byte cap")
+	_, _, _, reason = snapshot([]js.Value{js.ValueOf(map[string]any{
 		"id": 2, "method": "GET", "url": "http://app.test/", "timeoutMs": 3000,
 		"headers": []any{}, "body": uint8Array.New(0),
 	})})
@@ -114,6 +142,19 @@ func TestBridgeInputs(t *testing.T) {
 		"headers": []any{}, "body": js.Null(),
 	})})
 	require.Equal(t, blocked, reason)
+	for raw, want := range map[string]code{
+		"http://[::ffff:c000:201]/":  "",
+		"http://[::ffff:a00:1]/":     "",
+		"http://[::ffff:7f00:1]/":    blocked,
+		"http://[::ffff:a9fe:a9fe]/": blocked,
+		"http://[::ffff:192.0.2.1]/": blocked,
+	} {
+		_, _, _, reason := snapshot([]js.Value{js.ValueOf(map[string]any{
+			"id": 10, "method": "GET", "url": raw, "timeoutMs": 3000,
+			"headers": []any{}, "body": js.Null(),
+		})})
+		require.Equal(t, want, reason, raw)
+	}
 }
 
 func TestBridgeLifecycleAndFailures(t *testing.T) {

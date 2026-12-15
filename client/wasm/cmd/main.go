@@ -40,6 +40,9 @@ const (
 	icmpEchoRequest = 8
 	icmpCodeEcho    = 0
 	pingBufferSize  = 1500
+
+	maxProtectedEndpoints   = 16
+	maxProtectedEndpointLen = 8192
 )
 
 func main() {
@@ -138,6 +141,43 @@ func boolOption(jsOptions js.Value, name string) (*bool, error) {
 	}
 	b := v.Bool()
 	return &b, nil
+}
+
+// parseProtectedEndpoints reads the optional saved IdP/control endpoints
+// option. Boundaries are checked before copying any JS string into Go.
+func parseProtectedEndpoints(jsOptions js.Value) ([]string, error) {
+	v := jsOptions.Get("protectedEndpoints")
+	if v.IsNull() || v.IsUndefined() {
+		return nil, nil
+	}
+	if v.Type() != js.TypeObject || !js.Global().Get("Array").Call("isArray", v).Bool() {
+		return nil, errors.New("option protectedEndpoints must be an array")
+	}
+	n := js.Global().Get("Object").Invoke(v).Get("length").Int()
+	if n < 0 || n > maxProtectedEndpoints {
+		return nil, fmt.Errorf("option protectedEndpoints must have at most %d entries", maxProtectedEndpoints)
+	}
+	endpoints := make([]string, n)
+	for i := range n {
+		item := v.Index(i)
+		if item.Type() != js.TypeString {
+			return nil, fmt.Errorf("option protectedEndpoints[%d] must be a string", i)
+		}
+		if js.Global().Get("Object").Invoke(item).Get("length").Int() > maxProtectedEndpointLen {
+			return nil, fmt.Errorf("option protectedEndpoints[%d] is too long", i)
+		}
+		endpoint := item.String()
+		if endpoint == "" {
+			return nil, fmt.Errorf("option protectedEndpoints[%d] must not be empty", i)
+		}
+		for j := range len(endpoint) {
+			if endpoint[j] < 33 || endpoint[j] > 126 {
+				return nil, fmt.Errorf("option protectedEndpoints[%d] must be printable ASCII", i)
+			}
+		}
+		endpoints[i] = endpoint
+	}
+	return endpoints, nil
 }
 
 // createStartMethod creates the start method for the client
@@ -989,6 +1029,15 @@ func netBirdClientConstructor(_ js.Value, args []js.Value) any {
 			options, err := parseClientOptions(args[0])
 			if err != nil {
 				reject.Invoke(js.ValueOf(err.Error()))
+				return
+			}
+			endpoints, err := parseProtectedEndpoints(args[0])
+			if err != nil {
+				reject.Invoke(js.ValueOf(err.Error()))
+				return
+			}
+			if err := http.RememberProtectedEndpoints(options.ManagementURL, endpoints); err != nil {
+				reject.Invoke(js.ValueOf("option protectedEndpoints is invalid"))
 				return
 			}
 

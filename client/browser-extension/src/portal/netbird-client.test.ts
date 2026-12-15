@@ -60,6 +60,18 @@ test('connect creates the client with the stored options and the setup key, then
   assert.equal(client.state, 'connected')
 })
 
+test('connect passes saved protected endpoints to the client options', async () => {
+  const f = fake()
+  const protectedEndpoints = ['https://idp.example/token', 'https://login.idp.example/auth']
+  await new PortalClient(f.ctor, undefined, FAST).connect(config({ protectedEndpoints }))
+  assert.deepEqual(f.seen[0], {
+    managementURL: 'https://mgmt.example',
+    deviceName: 'Test Device',
+    setupKey: SECRET,
+    protectedEndpoints,
+  })
+})
+
 test('connect passes a JWT as jwtToken and never as setupKey', async () => {
   const f = fake()
   await new PortalClient(f.ctor, undefined, FAST).connect(config({ credential: { kind: 'jwt', value: ` ${SECRET}\n` } }))

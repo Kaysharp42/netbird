@@ -36,6 +36,12 @@ func allowedIP(ip netip.Addr) bool {
 
 func validHost(host string) bool {
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return false
+		}
+		if ip.Is4In6() {
+			return canonicalIPv6(ip) == host && allowedIP(ip)
+		}
 		return ip.String() == host && allowedIP(ip)
 	}
 	if len(host) > 253 || host == "localhost" || strings.HasSuffix(host, ".localhost") {
@@ -48,6 +54,49 @@ func validHost(host string) bool {
 		}
 	}
 	return !numeric.MatchString(parts[len(parts)-1])
+}
+
+// canonicalIPv6 formats the WHATWG URL IPv6 serialization. netip formats
+// IPv4-mapped addresses in dotted form, while browsers canonicalize them to
+// lowercase hex groups (::ffff:c000:201).
+func canonicalIPv6(ip netip.Addr) string {
+	b := ip.As16()
+	var groups [8]uint16
+	for i := range groups {
+		groups[i] = uint16(b[2*i])<<8 | uint16(b[2*i+1])
+	}
+	bestStart, bestLen := -1, 0
+	for i := 0; i < len(groups); {
+		if groups[i] != 0 {
+			i++
+			continue
+		}
+		j := i
+		for j < len(groups) && groups[j] == 0 {
+			j++
+		}
+		if j-i > bestLen {
+			bestStart, bestLen = i, j-i
+		}
+		i = j
+	}
+	if bestLen < 2 {
+		bestStart = -1
+	}
+	var sb strings.Builder
+	for i := 0; i < len(groups); {
+		if i == bestStart {
+			sb.WriteString("::")
+			i += bestLen
+			continue
+		}
+		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "::") {
+			sb.WriteByte(':')
+		}
+		sb.WriteString(strconv.FormatUint(uint64(groups[i]), 16))
+		i++
+	}
+	return sb.String()
 }
 
 func destination(raw string) (*url.URL, bool) {
@@ -106,8 +155,15 @@ func (r route) dial(ctx context.Context, address string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	deniedIPs, err := r.protectedIPs(ctx)
+	if err != nil {
+		return nil, err
+	}
 	answers := []string{host}
 	if _, err := netip.ParseAddr(host); err != nil {
+		if r.lookup == nil {
+			return nil, errBlocked
+		}
 		answers, err = r.lookup(ctx, host)
 		if err != nil {
 			return nil, err
@@ -117,7 +173,7 @@ func (r route) dial(ctx context.Context, address string) (net.Conn, error) {
 	for _, answer := range answers {
 		ip, err := netip.ParseAddr(answer)
 		ip = ip.Unmap()
-		if err != nil || !allowedIP(ip) || r.deny[ip.String()] {
+		if err != nil || !allowedIP(ip) || r.deny[ip.String()] || deniedIPs[ip] {
 			return nil, errBlocked
 		}
 		if !selected.IsValid() {
@@ -131,4 +187,43 @@ func (r route) dial(ctx context.Context, address string) (net.Conn, error) {
 		return nil, err
 	}
 	return r.connect(ctx, netip.AddrPortFrom(selected, uint16(p)))
+}
+
+// protectedIPs resolves protected hostnames through the same netstack
+// resolver used for the target. A target answer sharing an address with a
+// protected endpoint is denied, so hostname aliases and CNAMEs cannot bypass
+// the hostname block. Resolution failures fail closed; NXDOMAIN means there
+// is no address to deny.
+func (r route) protectedIPs(ctx context.Context) (map[netip.Addr]bool, error) {
+	var denied map[netip.Addr]bool
+	for name := range r.deny {
+		if _, err := netip.ParseAddr(name); err == nil {
+			continue
+		}
+		if r.lookup == nil {
+			return nil, errBlocked
+		}
+		answers, err := r.lookup(ctx, name)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			var dnsErr *net.DNSError
+			if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+				continue
+			}
+			return nil, errBlocked
+		}
+		for _, answer := range answers {
+			ip, err := netip.ParseAddr(answer)
+			if err != nil || !ip.IsValid() {
+				return nil, errBlocked
+			}
+			if denied == nil {
+				denied = make(map[netip.Addr]bool)
+			}
+			denied[ip.Unmap()] = true
+		}
+	}
+	return denied, nil
 }

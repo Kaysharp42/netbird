@@ -13,7 +13,11 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const maxLive = 8
+const (
+	maxLive       = 8
+	headerTimeout = 15 * time.Second
+	idleTimeout   = 30 * time.Second
+)
 
 type requestID uint64
 
@@ -28,6 +32,23 @@ type streams struct {
 	next      int
 	transport func() *http.Transport
 	connect   dialFunc
+	// Zero uses the production budgets; tests inject short durations.
+	headerWait time.Duration
+	idleWait   time.Duration
+}
+
+func (s *streams) headerBudget() time.Duration {
+	if s.headerWait > 0 {
+		return s.headerWait
+	}
+	return headerTimeout
+}
+
+func (s *streams) idleBudget() time.Duration {
+	if s.idleWait > 0 {
+		return s.idleWait
+	}
+	return idleTimeout
 }
 
 type operation struct {
@@ -76,7 +97,7 @@ func (s *streams) reserve(id requestID, deadline time.Time) (*operation, failure
 		s.active = make(map[requestID]*operation)
 	}
 	s.active[id] = op
-	op.arm(15 * time.Second)
+	op.arm(s.headerBudget())
 	op.checkDeadline()
 	if op.terminal.code != "" {
 		return nil, op.terminal
@@ -198,7 +219,7 @@ func (o *operation) open(req *http.Request) (*http.Response, failure) {
 	o.resp = resp
 	o.phase = body
 	o.noBody = req.Method == "HEAD" || resp.StatusCode == 204 || resp.StatusCode == 205 || resp.StatusCode == 304
-	o.arm(30 * time.Second)
+	o.arm(s.idleBudget())
 	return resp, failure{}
 }
 
@@ -277,7 +298,7 @@ func (o *operation) read() (part, failure) {
 		o.total += len(p.data)
 		o.seq++
 		o.pending = false
-		o.arm(30 * time.Second)
+		o.arm(o.owner.idleBudget())
 		return p, failure{}
 	}
 	if err == io.EOF && len(o.resp.Trailer) == 0 {
@@ -296,7 +317,7 @@ func readErrorCode(err error) code {
 	if err == nil {
 		return network
 	}
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.ErrUnexpectedEOF) || isFramingError(err) {
 		return protocol
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

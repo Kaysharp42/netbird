@@ -92,6 +92,15 @@ Go and portal watchdogs independently abort. Capacity errors: `busy`; size:
 `too_large`. SSE requires 200 UTF-8 `text/event-stream`. Decode incrementally
 across chunks, 64 KiB/event, no automatic reconnect.
 
+### TLS trust
+
+WASM has no system root store. Go verifies HTTPS through the embedded ISRG
+Root X1/X2 (Let's Encrypt) trust store only. Certificates from other public CAs
+or from an internal/private CA fail closed with `tls`; this is a known v2
+limitation, not a browser fallback. Internal sites need a certificate chain to
+an ISRG root, or a separately reviewed explicit private-CA trust option before
+that path is enabled.
+
 ## Authority before I/O (TM-13, TM-15, F-5)
 
 * Only a trusted portal address-bar action can authorize a new exact origin
@@ -117,9 +126,13 @@ across chunks, 64 KiB/event, no automatic reconnect.
   Reject URL parser disagreement. Test shortened, integer and hex IPv4 too.
   Go must check the actual netstack destination at dial, including DNS answers,
   and dial that checked address without a second lookup, preserving original
-  Host, SNI and certificate verification. If the dialer cannot enforce this,
-  block that path pending a checked dialer. No system DNS or direct fallback.
-  Private overlay addresses are expected; routes and NetBird ACLs still apply.
+  Host, SNI and certificate verification. Resolve protected endpoint hostnames
+  through the same netstack resolver and deny target answers that share their
+  addresses, so aliases and CNAMEs cannot bypass a blocked hostname. Seed saved
+  IdP endpoints before reconnect and keep a malformed refresh from clearing a
+  last-good list. If the dialer cannot enforce this, block that path pending a
+  checked dialer. No system DNS or direct fallback. Private overlay addresses
+  are expected; routes and NetBird ACLs still apply.
 * v2 **denies cross-origin before DNS**, even credentialless, for fetch/XHR,
   SSE, assets, forms, redirects and WS. No CORS emulation, opaque response,
   `no-cors` escape or inferred trust from sibling domains, shared IPs or ACAO.
